@@ -26,6 +26,7 @@
 #include "shearing_box/shearing_box.hpp"
 #include "shearing_box/orbital_advection.hpp"
 #include "mhd/mhd.hpp"
+#include "driver/driver.hpp"
 #include "dyn_grmhd/dyn_grmhd.hpp"
 
 namespace mhd {
@@ -109,11 +110,19 @@ void MHD::AssembleMHDTasks(std::map<std::string, std::shared_ptr<TaskList>> tl) 
                                                     state_dependency);
     TaskID psendu = tl["parabolic_stagen"]->AddTask(&MHD::SendU, this, prestu);
     TaskID precvu = tl["parabolic_stagen"]->AddTask(&MHD::RecvU, this, psendu);
-    TaskID boundary_dependency = precvu;
+    // shear-periodic x1 ghosts (no-ops without a shearing box), as in "stagen"
+    TaskID psendu_shr = tl["parabolic_stagen"]->AddTask(&MHD::SendU_Shr, this, precvu);
+    TaskID precvu_shr = tl["parabolic_stagen"]->AddTask(&MHD::RecvU_Shr, this,
+                                                        psendu_shr);
+    TaskID boundary_dependency = precvu_shr;
     if (has_any_sts_field_update) {
-      TaskID prestb = tl["parabolic_stagen"]->AddTask(&MHD::RestrictB, this, precvu);
+      TaskID prestb = tl["parabolic_stagen"]->AddTask(&MHD::RestrictB, this,
+                                                      precvu_shr);
       TaskID psendb = tl["parabolic_stagen"]->AddTask(&MHD::SendB, this, prestb);
-      boundary_dependency = tl["parabolic_stagen"]->AddTask(&MHD::RecvB, this, psendb);
+      TaskID precvb = tl["parabolic_stagen"]->AddTask(&MHD::RecvB, this, psendb);
+      TaskID psendb_shr = tl["parabolic_stagen"]->AddTask(&MHD::SendB_Shr, this, precvb);
+      boundary_dependency = tl["parabolic_stagen"]->AddTask(&MHD::RecvB_Shr, this,
+                                                            psendb_shr);
     }
     TaskID pprol = tl["parabolic_stagen"]->AddTask(&MHD::Prolongate, this,
                                                    boundary_dependency);
@@ -216,6 +225,20 @@ TaskStatus MHD::InitRecvParabolic(Driver *pdrive, int stage) {
     tstat = pbval_b->InitRecv(3);
     if (tstat != TaskStatus::complete) return tstat;
     tstat = pbval_b->InitFluxRecv(3);
+    if (tstat != TaskStatus::complete) return tstat;
+  }
+  // shearing box: post receives for the x1 ghosts; the shear offset is that of the
+  // state the sweep acts on (t for the pre-sweep, t + dt for the post-sweep, which runs
+  // before Mesh::time is advanced)
+  if (psbox_u != nullptr &&
+      (pmy_pack->pmesh->three_d || psbox_u->shearing_box_r_phi)) {
+    Real time = pmy_pack->pmesh->time;
+    if (pdrive->sts.sweep == Driver::STSSweep::post) {
+      time += pmy_pack->pmesh->dt;
+    }
+    tstat = psbox_u->InitRecv(time);
+    if (tstat != TaskStatus::complete) return tstat;
+    tstat = psbox_b->InitRecv(time);
   }
   return tstat;
 }
@@ -716,7 +739,7 @@ TaskStatus MHD::ClearSend(Driver *pdrive, int stage) {
 
   // with orbital advection check sends for U and B complete
   // only execute when (shearing box defined) AND (last stage) AND (3D OR 2d_r_phi)
-  if (porb_u != nullptr) {
+  if (porb_u != nullptr && pdrive->sts.sweep == Driver::STSSweep::none) {
     if ((stage == pdrive->nexp_stages) &&
         (pmy_pack->pmesh->three_d || porb_u->shearing_box_r_phi)) {
       tstat = porb_u->ClearSend();
@@ -775,8 +798,8 @@ TaskStatus MHD::ClearRecv(Driver *pdrive, int stage) {
   }
 
   // with orbital advection check receives of U and B are complete
-  if (porb_u != nullptr) {
-    // only execute when (last stage) AND (3D OR 2d_r_phi)
+  if (porb_u != nullptr && pdrive->sts.sweep == Driver::STSSweep::none) {
+    // only execute when (last stage) AND (3D OR 2d_r_phi), never inside an STS sweep
     if ((stage == pdrive->nexp_stages) &&
         (pmy_pack->pmesh->three_d || porb_u->shearing_box_r_phi)) {
       tstat = porb_u->ClearRecv();

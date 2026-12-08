@@ -337,12 +337,16 @@ void Driver::ValidateSTSConfiguration(Mesh *pm) {
                      "Hydro STS is not supported with shearing-box or orbital advection");
   }
 
+  // MHD STS with a shearing box / orbital advection (2026-12-07): the parabolic stage
+  // task list now refreshes the shear-periodic x1 ghosts (SendU_Shr/RecvU_Shr,
+  // SendB_Shr/RecvB_Shr, shear offset at the time of the sweep's state) and skips the
+  // orbital-advection buffers (no remap inside an STS stage). 2-D shearing boxes add a
+  // face-field source term in EField that the STS stage does not, so they stay refused.
   mhd::MHD *pmhd = pm->pmb_pack->pmhd;
-  if (has_mhd_sts && pmhd != nullptr &&
-      (pmhd->porb_u != nullptr || pmhd->porb_b != nullptr ||
-       pmhd->psbox_u != nullptr || pmhd->psbox_b != nullptr)) {
+  if (has_mhd_sts && pmhd != nullptr && pmhd->psbox_b != nullptr &&
+      pm->two_d) {
     DriverFatalError(__FILE__, __LINE__,
-                     "MHD STS is not supported with shearing-box or orbital advection");
+                     "MHD STS is not supported with a 2D shearing box");
   }
 }
 
