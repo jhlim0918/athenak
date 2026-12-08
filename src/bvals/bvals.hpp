@@ -19,7 +19,7 @@ enum BoundaryFace {undef=-1, inner_x1, outer_x1, inner_x2, outer_x2, inner_x3, o
 enum class BoundaryFlag {undef=-1,block, reflect, inflow, outflow, diode, hse_outflow,
                          user, periodic,
                          shear_periodic, vacuum, mg_zerograd, mg_zerofixed,
-                         mg_multipole, mg_slab};
+                         mg_multipole, mg_slab, hse_outflow_vf};
 
 #include <algorithm>
 #include <vector>

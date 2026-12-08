@@ -269,6 +269,20 @@ void BCHelperMHD(MeshBlockPack *ppack, DualArray2D<Real> b_in, DvceFaceFld4D<Rea
           b0.x3f(m,ks-k-1,j,i) = b0.x3f(m,ks,j,i);
         }
         break;
+      // hse_outflow_vf: "vertical field" -- Bx = By = 0 in the ghosts and dBz/dz = 0
+      // (Bz copied from the boundary face), as Riols & Lesur (2019), Loehnert & Peeters
+      // (2023), Tsung et al. (2025, MNRAS 542, 790) and Riols & Latter (2018, "VF").
+      // The ghost cells stay divergence-free (no horizontal field, uniform Bz).  The gas
+      // side is hse_outflow (hydro_bcs.cpp).
+      case BoundaryFlag::hse_outflow_vf:
+        for (int k=0; k<ng; ++k) {
+          b0.x1f(m,ks-k-1,j,i) = 0.0;
+          if (i == n1-1) {b0.x1f(m,ks-k-1,j,i+1) = 0.0;}
+          b0.x2f(m,ks-k-1,j,i) = 0.0;
+          if (j == n2-1) {b0.x2f(m,ks-k-1,j+1,i) = 0.0;}
+          b0.x3f(m,ks-k-1,j,i) = b0.x3f(m,ks,j,i);
+        }
+        break;
       case BoundaryFlag::inflow:
         for (int k=0; k<ng; ++k) {
           b0.x1f(m,ks-k-1,j,i) = b_in.d_view(IBX,BoundaryFace::inner_x3);
@@ -306,6 +320,15 @@ void BCHelperMHD(MeshBlockPack *ppack, DualArray2D<Real> b_in, DvceFaceFld4D<Rea
           if (i == n1-1) {b0.x1f(m,ke+k+1,j,i+1) = b0.x1f(m,ke,j,i+1);}
           b0.x2f(m,ke+k+1,j,i) = b0.x2f(m,ke,j,i);
           if (j == n2-1) {b0.x2f(m,ke+k+1,j+1,i) = b0.x2f(m,ke,j+1,i);}
+          b0.x3f(m,ke+k+2,j,i) = b0.x3f(m,ke+1,j,i);
+        }
+        break;
+      case BoundaryFlag::hse_outflow_vf:   // vertical field, as at inner_x3
+        for (int k=0; k<ng; ++k) {
+          b0.x1f(m,ke+k+1,j,i) = 0.0;
+          if (i == n1-1) {b0.x1f(m,ke+k+1,j,i+1) = 0.0;}
+          b0.x2f(m,ke+k+1,j,i) = 0.0;
+          if (j == n2-1) {b0.x2f(m,ke+k+1,j+1,i) = 0.0;}
           b0.x3f(m,ke+k+2,j,i) = b0.x3f(m,ke+1,j,i);
         }
         break;

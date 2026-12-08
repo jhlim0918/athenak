@@ -192,6 +192,16 @@ Mesh::Mesh(ParameterInput *pin) :
     mesh_bcs[BoundaryFace::inner_x3] = BoundaryFlag::undef;
     mesh_bcs[BoundaryFace::outer_x3] = BoundaryFlag::undef;
   }
+  // the hydrostatic outflow (and its vertical-field variant) exists for x3 faces only
+  for (int f = BoundaryFace::inner_x1; f <= BoundaryFace::outer_x2; ++f) {
+    if (mesh_bcs[f] == BoundaryFlag::hse_outflow ||
+        mesh_bcs[f] == BoundaryFlag::hse_outflow_vf) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << GetBoundaryString(mesh_bcs[f])
+                << " boundaries can only be applied in x3" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
 
   // set boolean flags indicating type of refinement (if any), and whether mesh is
   // periodic, depending on input strings
@@ -548,6 +558,8 @@ BoundaryFlag Mesh::GetBoundaryFlag(const std::string& input_string) {
     return BoundaryFlag::diode;
   } else if (input_string == "hse_outflow") {
     return BoundaryFlag::hse_outflow;
+  } else if (input_string == "hse_outflow_vf") {
+    return BoundaryFlag::hse_outflow_vf;
   } else if (input_string == "user") {
     return BoundaryFlag::user;
   } else if (input_string == "periodic") {
@@ -586,6 +598,8 @@ std::string Mesh::GetBoundaryString(BoundaryFlag input_flag) {
       return "diode";
     case BoundaryFlag::hse_outflow:
       return "hse_outflow";
+    case BoundaryFlag::hse_outflow_vf:
+      return "hse_outflow_vf";
     case BoundaryFlag::user:
       return "user";
     case BoundaryFlag::periodic:

@@ -272,6 +272,9 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
   // energy adds the ghost's.  The field BC (bfield_bcs.cpp) treats hse_outflow as
   // outflow, copying the edge faces into the ghosts, so the ghost's cell-centred field is
   // known here from the active faces: Bx, By as in the edge cell, Bz = the boundary face.
+  // hse_outflow_vf is the same for the gas; its field ghosts are vertical
+  // (bfield_bcs.cpp: Bx = By = 0, Bz = the boundary face), so the ghost field energy is
+  // Bz_face^2/2 only.
   // (The field exchange and CT update precede the physical BCs, so these faces are
   // current.)
   const bool mhd = (ppack->pmhd != nullptr);
@@ -327,7 +330,10 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
           }
         }
         break;
-      case BoundaryFlag::hse_outflow: {
+      case BoundaryFlag::hse_outflow:
+      case BoundaryFlag::hse_outflow_vf: {
+        const bool vf = (mb_bcs.d_view(m,BoundaryFace::inner_x3) ==
+                         BoundaryFlag::hse_outflow_vf);
         Real de = u0(m,IDN,ks,j,i);
         Real mx = u0(m,IM1,ks,j,i), my = u0(m,IM2,ks,j,i), mz = u0(m,IM3,ks,j,i);
         Real vx = mx/de, vy = my/de, vz = fmin(0.0, mz/de);
@@ -337,7 +343,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
           Real bh2 = SQR(0.5*(bx1f(m,ks,j,i) + bx1f(m,ks,j,i+1))) +
                      SQR(0.5*(bx2f(m,ks,j,i) + bx2f(m,ks,j+1,i)));
           emag_e = 0.5*(bh2 + SQR(0.5*(bx3f(m,ks,j,i) + bx3f(m,ks+1,j,i))));
-          emag_g = 0.5*(bh2 + SQR(bx3f(m,ks,j,i)));
+          emag_g = 0.5*((vf ? 0.0 : bh2) + SQR(bx3f(m,ks,j,i)));
         }
         if (ideal) {
           Real ekin = 0.5*(mx*mx + my*my + mz*mz)/de;
@@ -404,7 +410,10 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
           }
         }
         break;
-      case BoundaryFlag::hse_outflow: {
+      case BoundaryFlag::hse_outflow:
+      case BoundaryFlag::hse_outflow_vf: {
+        const bool vf = (mb_bcs.d_view(m,BoundaryFace::outer_x3) ==
+                         BoundaryFlag::hse_outflow_vf);
         Real de = u0(m,IDN,ke,j,i);
         Real mx = u0(m,IM1,ke,j,i), my = u0(m,IM2,ke,j,i), mz = u0(m,IM3,ke,j,i);
         Real vx = mx/de, vy = my/de, vz = fmax(0.0, mz/de);
@@ -414,7 +423,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
           Real bh2 = SQR(0.5*(bx1f(m,ke,j,i) + bx1f(m,ke,j,i+1))) +
                      SQR(0.5*(bx2f(m,ke,j,i) + bx2f(m,ke,j+1,i)));
           emag_e = 0.5*(bh2 + SQR(0.5*(bx3f(m,ke,j,i) + bx3f(m,ke+1,j,i))));
-          emag_g = 0.5*(bh2 + SQR(bx3f(m,ke+1,j,i)));
+          emag_g = 0.5*((vf ? 0.0 : bh2) + SQR(bx3f(m,ke+1,j,i)));
         }
         if (ideal) {
           Real ekin = 0.5*(mx*mx + my*my + mz*mz)/de;
