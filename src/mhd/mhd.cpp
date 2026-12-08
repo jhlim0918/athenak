@@ -130,7 +130,8 @@ MHD::MHD(MeshBlockPack *ppack, ParameterInput *pin) :
   // also implements ambipolar diffusion, so it is constructed if either the Ohmic
   // coefficient (eta_ohm) or the ambipolar coefficient (eta_ad) is supplied in <mhd>.
   if (pin->DoesParameterExist("mhd","eta_ohm") ||
-      pin->DoesParameterExist("mhd","eta_ad")) {
+      pin->DoesParameterExist("mhd","eta_ad") ||
+      pin->DoesParameterExist("mhd","ambipolar_model")) {
     presist = new Resistivity(ppack, pin);
     const bool active = (presist->eta_ohm != 0.0 || presist->eta_ad != 0.0);
     has_sts_resistivity = active &&

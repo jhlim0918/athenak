@@ -116,6 +116,12 @@ void ProblemGenerator::MRI3d(ParameterInput *pin, const bool restart) {
   Real kx = 2.0*(M_PI/x1size)*(static_cast<Real>(nwx));
   Real x3size = std::max(abs(pmy_mesh_->mesh_size.x3max),abs(pmy_mesh_->mesh_size.x3min));
   Real zfield_limit = pin->GetOrAddReal("problem","zlimit",x3size);
+  // kz_mode = n > 0 (2026-12-07): instead of random noise, seed one vertical mode,
+  // u_x = amp*sin(2 pi n z/Lz) (no density/pressure noise). With ifield = 2 (uniform Bz)
+  // this is a clean linear MRI growth-rate test, also with Ohmic or ambipolar diffusion.
+  int kz_mode = pin->GetOrAddInteger("problem","kz_mode",0);
+  Real kz = 2.0*M_PI*static_cast<Real>(kz_mode)
+            /(pmy_mesh_->mesh_size.x3max - pmy_mesh_->mesh_size.x3min);
 
   // capture variables for kernel
   auto &indcs = pmy_mesh_->mb_indcs;
@@ -195,6 +201,18 @@ void ProblemGenerator::MRI3d(ParameterInput *pin, const bool restart) {
     Real rd = d0;
     if (is_strat) {
       rd = d0*exp(-x3v*x3v/(2.0*hs));
+    }
+    if (kz_mode > 0) {           // single vertical mode, no noise
+      u0(m,IDN,k,j,i) = rd;
+      u0(m,IM1,k,j,i) = rd*amp*sin(kz*x3v);
+      u0(m,IM2,k,j,i) = 0.0;
+      u0(m,IM3,k,j,i) = 0.0;
+      if (eos.is_ideal) {
+        u0(m,IEN,k,j,i) = p0/gm1 + 0.5*SQR(0.5*(b0.x2f(m,k,j,i) + b0.x2f(m,k,j+1,i))) +
+                                   0.5*SQR(0.5*(b0.x3f(m,k,j,i) + b0.x3f(m,k+1,j,i)));
+      }
+      rand_pool64.free_state(rand_gen);
+      return;
     }
     // random perturbations to density (pressure) if EOS is isothermal
     if (!(eos.is_ideal)) {

@@ -32,6 +32,14 @@ class Resistivity {
   Real dtnew;
   Real eta_ohm;   // Ohmic resistivity coefficient (0 => Ohmic term off)
   Real eta_ad;    // ambipolar diffusion coefficient (0 => ambipolar term off)
+  // <mhd>/ambipolar_model = elsasser (3D only): constant ambipolar Elsasser number Am,
+  // eta_A = min(v_A^2/(Am Omega), eta_ad_max) (Riols et al. 2021). eta_ad then holds
+  // 1/(Am Omega), and the kernels divide it by the local density. eta_ad_max caps eta_A
+  // in either model (0 => no cap).
+  bool ad_elsasser = false;
+  Real ad_am = 0.0;       // ambipolar Elsasser number Am (elsasser model)
+  Real ad_omega = 0.0;    // Omega used in Am (elsasser model)
+  Real eta_ad_max = 0.0;  // cap on eta_A (0 => none)
   parabolic::DiffusionSelection mode =
       parabolic::DiffusionSelection::explicit_only;
 

@@ -52,6 +52,37 @@ Real EdgeJ3(const int m, const int k, const int j, const int i,
 }
 
 //----------------------------------------------------------------------------------------
+// Constant-Elsasser-number ambipolar diffusion (<mhd>/ambipolar_model = elsasser, 3D only;
+// 2026-12-07): eta_A = min(v_A^2/(Am Omega), eta_ad_max), as in Riols et al. (2021, eq. 14).
+// In the EMF E = c [B^2 J - (J.B) B] the coefficient c = eta_A/B^2 then varies per edge:
+//   c = eta_ad/rho_edge  with eta_ad = 1/(Am Omega),  capped so that c B^2 <= eta_ad_max.
+// rho_edge averages the four cells around the edge (the same cells the kernels use for the
+// diagonal B component). With the default model (constant eta_ad) and no cap, c = eta_ad.
+
+KOKKOS_INLINE_FUNCTION
+Real RhoE1(const DvceArray5D<Real> &w, const int m, const int k, const int j, const int i) {
+  return 0.25*(w(m,IDN,k,j,i) + w(m,IDN,k-1,j,i) + w(m,IDN,k,j-1,i) + w(m,IDN,k-1,j-1,i));
+}
+
+KOKKOS_INLINE_FUNCTION
+Real RhoE2(const DvceArray5D<Real> &w, const int m, const int k, const int j, const int i) {
+  return 0.25*(w(m,IDN,k,j,i) + w(m,IDN,k-1,j,i) + w(m,IDN,k,j,i-1) + w(m,IDN,k-1,j,i-1));
+}
+
+KOKKOS_INLINE_FUNCTION
+Real RhoE3(const DvceArray5D<Real> &w, const int m, const int k, const int j, const int i) {
+  return 0.25*(w(m,IDN,k,j,i) + w(m,IDN,k,j-1,i) + w(m,IDN,k,j,i-1) + w(m,IDN,k,j-1,i-1));
+}
+
+KOKKOS_INLINE_FUNCTION
+Real AdCoef(const Real eta, const bool els, const Real cap, const Real rho,
+            const Real bsq) {
+  Real c = els ? eta/rho : eta;
+  if (cap > 0.0 && c*bsq > cap) c = cap/bsq;
+  return c;
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn AddEMFConstantAmbipolar()
 //  \brief Adds electric field from ambipolar diffusion to corner-centered electric field
 //    E_amb = eta_ad * [ B^2 J - (J . B) B ]     (eta_A = eta_ad * B^2)
@@ -77,6 +108,9 @@ void Resistivity::AddEMFConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
   bool multi_d = pmy_pack->pmesh->multi_d;
   bool three_d = pmy_pack->pmesh->three_d;
   auto eta = eta_ad;
+  const bool els = ad_elsasser;    // per-edge coefficient (see AdCoef)
+  const Real cap = eta_ad_max;     // 0: no cap
+  auto &w0 = pmy_pack->pmhd->w0;
 
   //---- 1-D problem:
   // All edges co-located with x1-faces. No cross-component averaging needed.
@@ -191,7 +225,8 @@ void Resistivity::AddEMFConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
 
     Real Bsq_e1 = SQR(intBx_e1) + SQR(intBy_e1) + SQR(intBz_e1);
     Real JdotB_e1 = intJ1_e1*intBx_e1 + intJ2_e1*intBy_e1 + intJ3_e1*intBz_e1;
-    e1(m,k,j,i) += eta * (Bsq_e1*intJ1_e1 - JdotB_e1*intBx_e1);
+    Real c_e1 = AdCoef(eta, els, cap, els ? RhoE1(w0,m,k,j,i) : 1.0, Bsq_e1);
+    e1(m,k,j,i) += c_e1 * (Bsq_e1*intJ1_e1 - JdotB_e1*intBx_e1);
 
     // --- e2 at x2-edge (face i, cell j, face k) ---
     Real intJ1_e2 = 0.25*(EdgeJ1(m,k,j,  i-1,b0,size.d_view(m),multi_d,three_d)
@@ -211,7 +246,8 @@ void Resistivity::AddEMFConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
 
     Real Bsq_e2 = SQR(intBx_e2) + SQR(intBy_e2) + SQR(intBz_e2);
     Real JdotB_e2 = intJ1_e2*intBx_e2 + intJ2_e2*intBy_e2 + intJ3_e2*intBz_e2;
-    e2(m,k,j,i) += eta * (Bsq_e2*intJ2_e2 - JdotB_e2*intBy_e2);
+    Real c_e2 = AdCoef(eta, els, cap, els ? RhoE2(w0,m,k,j,i) : 1.0, Bsq_e2);
+    e2(m,k,j,i) += c_e2 * (Bsq_e2*intJ2_e2 - JdotB_e2*intBy_e2);
 
     // --- e3 at x3-edge (face i, face j, cell k) ---
     Real intJ1_e3 = 0.25*(EdgeJ1(m,k,  j,i-1,b0,size.d_view(m),multi_d,three_d)
@@ -231,7 +267,8 @@ void Resistivity::AddEMFConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
 
     Real Bsq_e3 = SQR(intBx_e3) + SQR(intBy_e3) + SQR(intBz_e3);
     Real JdotB_e3 = intJ1_e3*intBx_e3 + intJ2_e3*intBy_e3 + intJ3_e3*intBz_e3;
-    e3(m,k,j,i) += eta * (Bsq_e3*intJ3_e3 - JdotB_e3*intBz_e3);
+    Real c_e3 = AdCoef(eta, els, cap, els ? RhoE3(w0,m,k,j,i) : 1.0, Bsq_e3);
+    e3(m,k,j,i) += c_e3 * (Bsq_e3*intJ3_e3 - JdotB_e3*intBz_e3);
   });
 
   return;
@@ -257,6 +294,9 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
   bool multi_d = pmy_pack->pmesh->multi_d;
   bool three_d = pmy_pack->pmesh->three_d;
   auto eta = eta_ad;
+  const bool els = ad_elsasser;    // per-edge coefficient (see AdCoef)
+  const Real cap = eta_ad_max;     // 0: no cap
+  auto &w0 = pmy_pack->pmhd->w0;
 
   //---- 1-D problem:
   // All edges coincide with x1-faces. B^2 is the same at all edge positions.
@@ -361,7 +401,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     Real By = 0.25*(bcc(m,IBY,k,j,i) + bcc(m,IBY,k-1,j,i)
                    + bcc(m,IBY,k,j,i-1) + bcc(m,IBY,k-1,j,i-1));
     Real Bz = 0.5*(b0.x3f(m,k,j,i) + b0.x3f(m,k,j,i-1));
-    Real e2_k = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e2_k = AdCoef(eta, els, cap, els ? RhoE2(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ2(m,k,j,i,b0,size.d_view(m),three_d);
 
     // e2 at x2-edge (k+1)
@@ -369,7 +410,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.25*(bcc(m,IBY,k+1,j,i) + bcc(m,IBY,k,j,i)
               + bcc(m,IBY,k+1,j,i-1) + bcc(m,IBY,k,j,i-1));
     Bz = 0.5*(b0.x3f(m,k+1,j,i) + b0.x3f(m,k+1,j,i-1));
-    Real e2_kp1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e2_kp1 = AdCoef(eta, els, cap, els ? RhoE2(w0,m,k+1,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ2(m,k+1,j,i,b0,size.d_view(m),three_d);
 
     Real e2_fc = 0.5*(e2_k + e2_kp1);
@@ -379,7 +421,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.5*(b0.x2f(m,k,j,i) + b0.x2f(m,k,j,i-1));
     Bz = 0.25*(bcc(m,IBZ,k,j,i) + bcc(m,IBZ,k,j-1,i)
               + bcc(m,IBZ,k,j,i-1) + bcc(m,IBZ,k,j-1,i-1));
-    Real e3_j = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e3_j = AdCoef(eta, els, cap, els ? RhoE3(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ3(m,k,j,i,b0,size.d_view(m),multi_d);
 
     // e3 at x3-edge (j+1)
@@ -387,7 +430,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.5*(b0.x2f(m,k,j+1,i) + b0.x2f(m,k,j+1,i-1));
     Bz = 0.25*(bcc(m,IBZ,k,j+1,i) + bcc(m,IBZ,k,j,i)
               + bcc(m,IBZ,k,j+1,i-1) + bcc(m,IBZ,k,j,i-1));
-    Real e3_jp1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e3_jp1 = AdCoef(eta, els, cap, els ? RhoE3(w0,m,k,j+1,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ3(m,k,j+1,i,b0,size.d_view(m),multi_d);
 
     Real e3_fc = 0.5*(e3_j + e3_jp1);
@@ -407,7 +451,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     Real By = 0.5*(b0.x2f(m,k,j,i) + b0.x2f(m,k,j,i-1));
     Real Bz = 0.25*(bcc(m,IBZ,k,j,i) + bcc(m,IBZ,k,j-1,i)
                    + bcc(m,IBZ,k,j,i-1) + bcc(m,IBZ,k,j-1,i-1));
-    Real e3_i = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e3_i = AdCoef(eta, els, cap, els ? RhoE3(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ3(m,k,j,i,b0,size.d_view(m),multi_d);
 
     // e3 at x3-edge (i+1)
@@ -415,7 +460,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.5*(b0.x2f(m,k,j,i+1) + b0.x2f(m,k,j,i));
     Bz = 0.25*(bcc(m,IBZ,k,j,i+1) + bcc(m,IBZ,k,j-1,i+1)
               + bcc(m,IBZ,k,j,i) + bcc(m,IBZ,k,j-1,i));
-    Real e3_ip1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e3_ip1 = AdCoef(eta, els, cap, els ? RhoE3(w0,m,k,j,i+1) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ3(m,k,j,i+1,b0,size.d_view(m),multi_d);
 
     Real e3_fc = 0.5*(e3_i + e3_ip1);
@@ -425,7 +471,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
               + bcc(m,IBX,k,j-1,i) + bcc(m,IBX,k-1,j-1,i));
     By = 0.5*(b0.x2f(m,k,j,i) + b0.x2f(m,k-1,j,i));
     Bz = 0.5*(b0.x3f(m,k,j,i) + b0.x3f(m,k,j-1,i));
-    Real e1_k = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e1_k = AdCoef(eta, els, cap, els ? RhoE1(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ1(m,k,j,i,b0,size.d_view(m),multi_d,three_d);
 
     // e1 at x1-edge (k+1)
@@ -433,7 +480,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
               + bcc(m,IBX,k+1,j-1,i) + bcc(m,IBX,k,j-1,i));
     By = 0.5*(b0.x2f(m,k+1,j,i) + b0.x2f(m,k,j,i));
     Bz = 0.5*(b0.x3f(m,k+1,j,i) + b0.x3f(m,k+1,j-1,i));
-    Real e1_kp1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e1_kp1 = AdCoef(eta, els, cap, els ? RhoE1(w0,m,k+1,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ1(m,k+1,j,i,b0,size.d_view(m),multi_d,three_d);
 
     Real e1_fc = 0.5*(e1_k + e1_kp1);
@@ -453,7 +501,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
                    + bcc(m,IBX,k,j-1,i) + bcc(m,IBX,k-1,j-1,i));
     Real By = 0.5*(b0.x2f(m,k,j,i) + b0.x2f(m,k-1,j,i));
     Real Bz = 0.5*(b0.x3f(m,k,j,i) + b0.x3f(m,k,j-1,i));
-    Real e1_j = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e1_j = AdCoef(eta, els, cap, els ? RhoE1(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ1(m,k,j,i,b0,size.d_view(m),multi_d,three_d);
 
     // e1 at x1-edge (j+1)
@@ -461,7 +510,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
               + bcc(m,IBX,k,j,i) + bcc(m,IBX,k-1,j,i));
     By = 0.5*(b0.x2f(m,k,j+1,i) + b0.x2f(m,k-1,j+1,i));
     Bz = 0.5*(b0.x3f(m,k,j+1,i) + b0.x3f(m,k,j,i));
-    Real e1_jp1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e1_jp1 = AdCoef(eta, els, cap, els ? RhoE1(w0,m,k,j+1,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ1(m,k,j+1,i,b0,size.d_view(m),multi_d,three_d);
 
     Real e1_fc = 0.5*(e1_j + e1_jp1);
@@ -471,7 +521,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.25*(bcc(m,IBY,k,j,i) + bcc(m,IBY,k-1,j,i)
               + bcc(m,IBY,k,j,i-1) + bcc(m,IBY,k-1,j,i-1));
     Bz = 0.5*(b0.x3f(m,k,j,i) + b0.x3f(m,k,j,i-1));
-    Real e2_i = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e2_i = AdCoef(eta, els, cap, els ? RhoE2(w0,m,k,j,i) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+              * (SQR(Bx) + SQR(By) + SQR(Bz))
               * EdgeJ2(m,k,j,i,b0,size.d_view(m),three_d);
 
     // e2 at x2-edge (i+1)
@@ -479,7 +530,8 @@ void Resistivity::AddFluxConstantAmbipolar(const DvceFaceFld4D<Real> &b0,
     By = 0.25*(bcc(m,IBY,k,j,i+1) + bcc(m,IBY,k-1,j,i+1)
               + bcc(m,IBY,k,j,i) + bcc(m,IBY,k-1,j,i));
     Bz = 0.5*(b0.x3f(m,k,j,i+1) + b0.x3f(m,k,j,i));
-    Real e2_ip1 = eta * (SQR(Bx) + SQR(By) + SQR(Bz))
+    Real e2_ip1 = AdCoef(eta, els, cap, els ? RhoE2(w0,m,k,j,i+1) : 1.0, SQR(Bx) + SQR(By) + SQR(Bz))
+                * (SQR(Bx) + SQR(By) + SQR(Bz))
                 * EdgeJ2(m,k,j,i+1,b0,size.d_view(m),three_d);
 
     Real e2_fc = 0.5*(e2_i + e2_ip1);

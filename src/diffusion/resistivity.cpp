@@ -50,19 +50,61 @@ Resistivity::Resistivity(MeshBlockPack *pp, ParameterInput *pin) :
   dtnew = static_cast<Real>(std::numeric_limits<float>::max());
   // Read non-ideal MHD coefficients (if any). A non-zero value enables the term.
   eta_ohm = pin->GetOrAddReal("mhd","eta_ohm",0.0);
-  eta_ad  = pin->GetOrAddReal("mhd","eta_ad",0.0);
-  mode = ParseResistivityIntegrator(pin);
-  if (mode == parabolic::DiffusionSelection::sts_only &&
-      (!std::isfinite(eta_ad) || eta_ad != 0.0)) {
+  std::string ad_model = pin->GetOrAddString("mhd","ambipolar_model","constant");
+  if (ad_model == "elsasser") {
+    // constant Am: eta_A = v_A^2/(Am Omega) = eta_ad B^2/rho with eta_ad = 1/(Am Omega)
+    if (pin->DoesParameterExist("mhd","eta_ad")) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<mhd>/ambipolar_model = elsasser sets eta_A from "
+                << "ambipolar_am; remove <mhd>/eta_ad" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!(pp->pmesh->three_d)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<mhd>/ambipolar_model = elsasser is implemented in 3D only"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    ad_am = pin->GetReal("mhd","ambipolar_am");
+    Real om_default = 1.0;
+    if (pin->DoesParameterExist("shearing_box","omega0")) {
+      om_default = pin->GetReal("shearing_box","omega0");
+    }
+    ad_omega = pin->GetOrAddReal("mhd","ambipolar_omega",om_default);
+    if (!(ad_am > 0.0) || !(ad_omega > 0.0)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<mhd>/ambipolar_am and ambipolar_omega must be > 0"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    ad_elsasser = true;
+    eta_ad = 1.0/(ad_am*ad_omega);
+  } else if (ad_model == "constant") {
+    eta_ad  = pin->GetOrAddReal("mhd","eta_ad",0.0);
+  } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "Ambipolar diffusion is not supported with STS; use explicit "
-              << "integration" << std::endl;
+              << "<mhd>/ambipolar_model = '" << ad_model
+              << "' must be 'constant' or 'elsasser'" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  eta_ad_max = pin->GetOrAddReal("mhd","eta_ad_max",0.0);
+  mode = ParseResistivityIntegrator(pin);
+  // Ambipolar diffusion with RKL2 STS (2026-12-07): allowed. Each STS stage re-applies
+  // the boundary exchange and ConToPrim, so the AD kernels see current bcc0 and w0; the
+  // (nonlinear) diffusivity is frozen only within one stage. STS needs a positive Ohmic
+  // coefficient or an active ambipolar term.
+  if (mode == parabolic::DiffusionSelection::sts_only &&
+      (!std::isfinite(eta_ad) || eta_ad < 0.0)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "STS requires a finite, non-negative ambipolar coefficient" << std::endl;
     std::exit(EXIT_FAILURE);
   }
   if (mode == parabolic::DiffusionSelection::sts_only &&
-      (!std::isfinite(eta_ohm) || eta_ohm <= 0.0)) {
+      (!std::isfinite(eta_ohm) || eta_ohm < 0.0 ||
+       (eta_ohm == 0.0 && eta_ad == 0.0))) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "STS requires positive constant Ohmic resistivity" << std::endl;
+              << "STS requires positive Ohmic resistivity or ambipolar diffusion"
+              << std::endl;
     std::exit(EXIT_FAILURE);
   }
 }
@@ -372,6 +414,8 @@ void Resistivity::NewTimeStep(const DvceArray5D<Real> &w0, const EOS_Data &eos_d
   auto &bcc0 = pmy_pack->pmhd->bcc0;
   Real eta_o = eta_ohm;
   Real eta_a = eta_ad;
+  const bool els = ad_elsasser;
+  const Real cap = eta_ad_max;
 
   // find smallest dx^2/(eta_ohm + eta_ad*B^2) over all cells, then scale by fac
   Kokkos::parallel_reduce("resist_newdt", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
@@ -383,8 +427,11 @@ void Resistivity::NewTimeStep(const DvceArray5D<Real> &w0, const EOS_Data &eos_d
     k += ks;
     j += js;
 
-    Real eta = eta_o + eta_a*(SQR(bcc0(m,IBX,k,j,i)) + SQR(bcc0(m,IBY,k,j,i))
-                            + SQR(bcc0(m,IBZ,k,j,i)));
+    Real eta_amb = eta_a*(SQR(bcc0(m,IBX,k,j,i)) + SQR(bcc0(m,IBY,k,j,i))
+                          + SQR(bcc0(m,IBZ,k,j,i)));
+    if (els) eta_amb /= w0(m,IDN,k,j,i);           // constant Am: eta_A = v_A^2/(Am Omega)
+    if (cap > 0.0 && eta_amb > cap) eta_amb = cap;
+    Real eta = eta_o + eta_amb;
     if (eta > 0.0) {
       min_dt = fmin(min_dt, SQR(size.d_view(m).dx1)/eta);
       if (multi_d) {
