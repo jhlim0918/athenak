@@ -5,7 +5,9 @@ where it is, the surface density map Sigma(x, y) = Int rho dz (float32), the dif
 mass dM/dz = Int rho dx dy (KOS02 eq. 19) and the total mass in the box.
 
 Usage (on the cluster, from the run directory's parent):
-    python3 tier2_reduce.py MODEL      -> MODEL/reduced.npz
+    python3 tier2_reduce.py MODEL [BASENAME]   -> MODEL/reduced.npz
+(BASENAME: the dumps' job basename when the directory is not the model letter, e.g.
+ C_hllc kosC; default kos<MODEL>)
 """
 import sys, os, glob
 import numpy as np
@@ -13,7 +15,8 @@ sys.path.insert(0, '/data/limjay/athenak_fargoamr_gpu/vis/python')
 import bin_convert as bc
 
 m = sys.argv[1]
-files = sorted(glob.glob(os.path.join(m, 'bin', 'kos%s.*.bin' % m)))
+base = sys.argv[2] if len(sys.argv) > 2 else 'kos' + m
+files = sorted(glob.glob(os.path.join(m, 'bin', base + '.*.bin')))
 T, RMAX, LOC, SIG, DMDZ, MASS = [], [], [], [], [], []
 for f in files:
     b = bc.read_binary(f)
