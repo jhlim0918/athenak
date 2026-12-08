@@ -1,0 +1,29 @@
+# Overlay for a hydro -> MHD restart with a NET VERTICAL FLUX and the stabilising recipe of
+# Tsung et al. (2025, MNRAS 542, 790, sec. 2), for the SC14 64H x 64H x 16H box (4 cells/H).
+# Same morph as the net-flux run that died at t ~ 108 (h-gpu job 1853, b3lad_mhd_bz1e3_renorm_r4:
+# gravito_turb_l64z16_mhd_morph_overlay.athinput + beta_cool = 3 from b10ramp_renorm_r4 t = 100),
+# plus
+#   bz_sin_amp = 0.5   Bz = B0 [1 + 0.5 sin(2 pi x/Lx)] (their eq. 10): no box-filling channel
+#   temp_ceil = 100    P/rho <= 100 P0/rho0 (their 100 T0): the failed run's empty midplane cell
+#                      reached cs ~ 280, i.e. ~17000 T0
+#   hse_outflow_vf     z boundaries with a vertical field (Bx = By = 0, dBz/dz = 0 in the ghosts)
+# Mass renormalization is inherited from the restart, as in job 1853.
+#   athena -r b10ramp_renorm_r4.GravitoTurb.00010.rst -i <this file> hydro_srcterms/bcool_beta=3 ...
+<mhd>
+restart_from_hydro = true
+rsolver   = hlld      # the restart's hllc is a hydro-only solver
+
+<mesh>
+ix3_bc    = hse_outflow_vf
+ox3_bc    = hse_outflow_vf
+
+<problem>
+b_config  = vertical
+plasma_beta = 1.0e3
+bz_sin_amp = 0.5
+temp_ceil = 100.0
+va_max    = 20.0
+
+<output2>
+variable  = mhd_w_bcc # the restart's hydro_w does not exist in an MHD run
+id        = mhd_w_bcc # file names (the restart carries id = hydro_w)

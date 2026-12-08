@@ -81,11 +81,36 @@
 //! added.  With MHD the magnetic field is not rescaled either (the net flux is a
 //! conserved parameter of the box): density, momenta, scalars and the non-magnetic part
 //! of the total energy are.
+//! <problem>/mass_renorm_mode chooses WHERE the mass goes back (2026-11-23):
+//!   multiplicative (default)  the global factor above: drho proportional to rho, so the
+//!                 corona and wind get their share
+//!   gaussian      Tsung et al. 2025 (MNRAS 542, 790, sec. 2): drho = A exp(-z^2/h^2) in
+//!                 every cell, A fixed so that the total mass is M_target again, with
+//!                 h = <problem>/mass_renorm_h (default cs0/omega0, their H "defined by
+//!                 the mid-plane cs0" = 2.126 in SC14 units).  The added mass carries the
+//!                 cell's velocity and specific internal energy (the latter from the
+//!                 primitives: E - KE - B^2/2 is inaccurate in the low-beta corona; scalars
+//!                 keep their concentration), so only the placement differs from the
+//!                 multiplicative mode.  If the box has GAINED mass (M > M_target, e.g.
+//!                 floor mass early on), the excess is removed with the multiplicative
+//!                 factor (a Gaussian removal could empty low-density midplane cells).
+//! Dense gas in the multiplicative mode (2026-12-07): with <problem>/mass_renorm_rho_dense
+//! = rho_d > 0 the mass in cells with rho > rho_d is measured each step, and history
+//! column dm_renorm_dense (the last column) holds the mass the renormalization added to
+//! those cells since the previous row.  With <problem>/mass_renorm_skip_dense = true they
+//! are left out of the rescaling: only the cells with rho <= rho_d are multiplied, by
+//! f = (M_target - M_dense)/(M - M_dense), so the total is restored without feeding
+//! fragments (dm_renorm_dense is then 0).  The cell test uses the density at the moment
+//! of the renormalization, for the sum and the rescaling alike.  Gaussian mode: refused.
 //!
 //! MHD (an <mhd> block instead of <hydro>; source terms in <mhd_srcterms>; 2026-10-22):
 //! the same disc threaded by a field set by <problem>/b_config,
 //!   none          B = 0
-//!   vertical      uniform Bz = B0: net vertical flux
+//!   vertical      Bz = B0 [1 + bz_sin_amp sin(2 pi x/Lx)]: net vertical flux B0 Lx Ly
+//!                 (<problem>/bz_sin_amp, default 0 = uniform; Tsung et al. 2025,
+//!                 MNRAS 542, 790, eq. 10, use 0.5 after Salvesen et al. 2016: the
+//!                 x-dependence of the Alfven speed keeps a box-filling MRI channel from
+//!                 forming)
 //!   vertical_znf  Bz = B0 sin(2 pi x/Lx): zero net flux
 //!   toroidal_znf  By = B0 sin(2 pi b_nz z/Lz): zero-net-flux toroidal seed, b_nz whole
 //!                 wavelengths over the box height (<problem>/b_nz, default 1; the seed of
@@ -98,6 +123,14 @@
 //! (velocity and temperature kept, so momentum and internal energy scale with the added
 //! mass; the field is untouched).  The mass it adds is history column dm_vafloor (per
 //! interval, summed over ranks).  MHD history columns: rho_wmax = int rho*(-Bx*By) dV,
+//! Temperature ceiling (<problem>/temp_ceil > 0, hydro or MHD): after every stage the
+//! internal energy of each active cell is capped at P/rho <= temp_ceil * P0/rho0 (the
+//! initial midplane value, cs0^2/gamma), removing the excess (history column de_tceil,
+//! per interval, summed over ranks).  Tsung et al. (2025) use 100 T0.  A cell emptied to
+//! the Alfven floor otherwise keeps its temperature and can reach cs ~ 300 (the net-flux
+//! run that died at t ~ 108, 2026-11-09).  The cap acts in the user source term, before
+//! the stage's orbital-advection remap and CT update, so dumps can sit slightly above it
+//! (1.52 for a 1.5 T0 ceiling in a 16H test; 2.0 during the cold-start transient).
 //! wmax = int -Bx*By dV (Maxwell stress, add to wgrv + wrey for alpha'), emag = int B^2/2 dV,
 //! babs = int |B| dV and divb = int |div B| dx dV (div B from the face fields, dx = the
 //! cell's smallest width): divb/babs is the mean relative divergence, round-off under CT.
@@ -107,6 +140,18 @@
 //! are then dropped, main.cpp), and output variables mhd_*: the hydro conserved
 //! variables become the MHD ones, and the b_config field is added with its energy here.
 //! The flag is cleared after the conversion, so later restarts are plain MHD restarts.
+//! Net-flux ramp (MHD, <problem>/bz_ramp_beta > 0; 2026-11-20): a uniform vertical field
+//! that grows linearly from 0 at t = bz_ramp_t0 to B_r = sqrt(2 P0/bz_ramp_beta) at
+//! t = bz_ramp_t1, on top of the b_config field (Bai & Stone 2013, ApJ 767, 30: zero-net-
+//! flux turbulence first, then the net flux added in proportion to dt, which avoids the
+//! box-filling channel flow of a net flux switched on at once).  Once per cycle (last
+//! stage) every face Bz gets B_r [f(t+dt) - f(t)], f = clip((t-t0)/(t1-t0), 0, 1); a
+//! uniform increment is divergence-free and the increments telescope, so the net flux is
+//! B_r Lx Ly after t1 to round-off (restarts included).  It is added to both registers
+//! b0 and b1 before this stage's CT, whose b = gam0*b + gam1*b1 + curl E then carries it
+//! whole (gam0 + gam1 = 1; rk4 is refused).  The gas keeps its pressure: the total energy
+//! gets Bz*dB + dB^2/2, Bz the cell-centred field of the last primitive recovery (exact in
+//! a laminar disc, lagged by one stage otherwise).  History column bz_ramp = B_r f(t).
 
 #include <algorithm>
 #include <cfloat>
@@ -140,7 +185,9 @@ void GravitoTurbRefinement(MeshBlockPack *pmbp);
 // User source terms: Alfven-speed floor (va_max) and mass renormalization (mass_renorm)
 void GravitoTurbUserSrcs(Mesh *pm, const Real bdt);
 void GravitoTurbAlfvenFloor(Mesh *pm);
+void GravitoTurbTempCeiling(Mesh *pm);
 void GravitoTurbRenormalizeMass(Mesh *pm);
+void GravitoTurbRampNetFlux(Mesh *pm);
 // MHD: the <problem>/b_config field and its energy (t = 0, or a hydro -> MHD restart)
 void GravitoTurbSetField(ParameterInput *pin, MeshBlockPack *pmbp);
 
@@ -158,10 +205,21 @@ struct GravitoTurbVariables {
   Real dm_renorm;     // mass injected since the last history row (same on every rank)
   int renorm_cycle;   // cycle of the current renormalization count
   int renorm_calls;   // source-term calls so far in that cycle (one per stage)
-  int nstages;        // explicit stages of <time>/integrator (as in driver.cpp)
+  bool renorm_gauss;  // mass_renorm_mode = gaussian: drho ~ exp(-z^2/renorm_h^2)
+  Real renorm_h;      // width of the Gaussian injection profile
+  Real renorm_rho_dense;   // density above which gas counts as dense (0: no split)
+  bool renorm_skip_dense;  // leave the dense gas out of the rescaling
+  Real dm_renorm_dense;    // mass added to dense gas since the last history row (global)
+  int nstages;       // explicit stages of <time>/integrator (as in driver.cpp)
   bool mhd;           // the gas is an <mhd> fluid
   Real va_max;        // Alfven-speed ceiling (MHD; 0: off)
   Real dm_vafloor;    // mass the Alfven floor added since the last history row (this rank)
+  Real temp_ceil;     // temperature ceiling in units of the initial midplane T (0: off)
+  Real prho_max;      // the ceiling as P/rho = temp_ceil*cs0^2/gamma
+  Real de_tceil;      // internal energy removed by the ceiling since the last row (rank)
+  bool bz_ramp;       // net-flux ramp on (MHD, bz_ramp_beta > 0)
+  Real bz_ramp_b;     // the field the ramp reaches, sqrt(2 P0/bz_ramp_beta)
+  Real bz_ramp_t0, bz_ramp_t1;
 };
 GravitoTurbVariables gt_var;
 
@@ -189,8 +247,9 @@ DvceArray5D<Real> &GasW0(MeshBlockPack *pmbp) {
   return (pmbp->pmhd != nullptr) ? pmbp->pmhd->w0 : pmbp->phydro->w0;
 }
 
-// total gas mass in the active cells of all MeshBlocks on all ranks
-Real TotalGasMass(MeshBlockPack *pmbp) {
+// total gas mass in the active cells of all MeshBlocks on all ranks; with rho_above > 0
+// only the cells denser than rho_above are counted
+Real TotalGasMass(MeshBlockPack *pmbp, const Real rho_above = 0.0) {
   auto &indcs = pmbp->pmesh->mb_indcs;
   int is = indcs.is, js = indcs.js, ks = indcs.ks;
   int ni = indcs.nx1, nj = indcs.nx2, nk = indcs.nx3;
@@ -205,7 +264,8 @@ Real TotalGasMass(MeshBlockPack *pmbp) {
     int k = ks + ((idx/(ni*nj)) % nk);
     int m = idx/(ni*nj*nk);
     Real vol = size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
-    lsum += u0(m,IDN,k,j,i)*vol;
+    Real den = u0(m,IDN,k,j,i);
+    if (rho_above <= 0.0 || den > rho_above) lsum += den*vol;
   }, Kokkos::Sum<Real>(mgas));
 #if MPI_PARALLEL_ENABLED
   MPI_Allreduce(MPI_IN_PLACE, &mgas, 1, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
@@ -268,6 +328,15 @@ void ProblemGenerator::GravitoTurb(ParameterInput *pin, const bool restart) {
   gt_var.mhd = is_mhd;
   gt_var.va_max = pin->GetOrAddReal("problem", "va_max", 0.0);
   gt_var.dm_vafloor = 0.0;
+  gt_var.temp_ceil = pin->GetOrAddReal("problem", "temp_ceil", 0.0);
+  Real cs0_ceil = pin->GetOrAddReal("problem", "cs0", 2.12625);
+  gt_var.prho_max = gt_var.temp_ceil*SQR(cs0_ceil)/eos.gamma;   // P0/rho0 = cs0^2/gamma
+  gt_var.de_tceil = 0.0;
+  if (gt_var.temp_ceil > 0.0 && !eos.is_ideal) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "gravito_turb: <problem>/temp_ceil needs an ideal-gas EOS" << std::endl;
+    exit(EXIT_FAILURE);
+  }
   user_hist_func = GravitoTurbHistory;
 
   // Jeans-number refinement criterion (used by <amr_criterionN> method = user)
@@ -295,13 +364,83 @@ void ProblemGenerator::GravitoTurb(ParameterInput *pin, const bool restart) {
   gt_var.dm_renorm = 0.0;
   gt_var.renorm_cycle = -1;
   gt_var.renorm_calls = 0;
-  if (gt_var.mass_renorm || (is_mhd && gt_var.va_max > 0.0)) {
+  {
+    std::string mode = pin->GetOrAddString("problem", "mass_renorm_mode",
+                                           "multiplicative");
+    if (mode != "multiplicative" && mode != "gaussian") {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl
+                << "<problem>/mass_renorm_mode = " << mode << " (use multiplicative or "
+                << "gaussian)" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    gt_var.renorm_gauss = (mode == "gaussian");
+    Real cs0_h = pin->GetOrAddReal("problem", "cs0", 2.12625);
+    gt_var.renorm_h = pin->GetOrAddReal("problem", "mass_renorm_h",
+                                        cs0_h/gt_var.omega0);
+    if (gt_var.mass_renorm && gt_var.renorm_gauss && global_variable::my_rank == 0) {
+      std::cout << "gravito_turb: mass renormalization adds drho ~ exp(-z^2/h^2), h = "
+                << gt_var.renorm_h << std::endl;
+    }
+    // dense gas in the multiplicative mode (see the file header)
+    gt_var.renorm_rho_dense = pin->GetOrAddReal("problem", "mass_renorm_rho_dense", 0.0);
+    gt_var.renorm_skip_dense = pin->GetOrAddBoolean("problem", "mass_renorm_skip_dense",
+                                                    false);
+    gt_var.dm_renorm_dense = 0.0;
+    if (gt_var.mass_renorm &&
+        ((gt_var.renorm_skip_dense && gt_var.renorm_rho_dense <= 0.0) ||
+         (gt_var.renorm_rho_dense > 0.0 && gt_var.renorm_gauss))) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<problem>/mass_renorm_skip_dense needs "
+                << "mass_renorm_rho_dense > 0, and both need mass_renorm_mode = "
+                << "multiplicative" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    if (gt_var.mass_renorm && gt_var.renorm_rho_dense > 0.0 &&
+        global_variable::my_rank == 0) {
+      std::cout << "gravito_turb: mass renormalization "
+                << (gt_var.renorm_skip_dense ? "leaves out" : "measures what it adds to")
+                << " gas at rho > " << gt_var.renorm_rho_dense << std::endl;
+    }
+  }
+  // net-flux ramp (see the file header); B_r from P0 = K rho0^gamma as in SetField
+  Real ramp_beta = pin->GetOrAddReal("problem", "bz_ramp_beta", 0.0);
+  gt_var.bz_ramp = (ramp_beta > 0.0);
+  gt_var.bz_ramp_t0 = pin->GetOrAddReal("problem", "bz_ramp_t0", 0.0);
+  gt_var.bz_ramp_t1 = pin->GetOrAddReal("problem", "bz_ramp_t1", 0.0);
+  gt_var.bz_ramp_b = 0.0;
+  if (gt_var.bz_ramp) {
+    if (!is_mhd || gt_var.bz_ramp_t1 <= gt_var.bz_ramp_t0) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "gravito_turb: <problem>/bz_ramp_beta needs an <mhd> block and "
+                << "bz_ramp_t1 > bz_ramp_t0" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    Real rho0_r = pin->GetOrAddReal("problem", "rho0", 1.0);
+    Real cs0_r = pin->GetOrAddReal("problem", "cs0", 2.12625);
+    Real p0_r = SQR(cs0_r)*rho0_r/eos.gamma;   // K rho0^gamma with K = cs0^2/(gamma rho0^(gamma-1))
+    gt_var.bz_ramp_b = std::sqrt(2.0*p0_r/ramp_beta);
+    if (global_variable::my_rank == 0) {
+      std::cout << "gravito_turb MHD: net-flux ramp Bz 0 -> " << gt_var.bz_ramp_b
+                << " (plasma beta " << ramp_beta << ") over t = " << gt_var.bz_ramp_t0
+                << " -> " << gt_var.bz_ramp_t1 << std::endl;
+    }
+  }
+
+  if (gt_var.mass_renorm || (is_mhd && gt_var.va_max > 0.0) || gt_var.temp_ceil > 0.0 ||
+      gt_var.bz_ramp) {
     user_srcs = true;
     user_srcs_func = GravitoTurbUserSrcs;
   }
-  if (gt_var.mass_renorm) {
-    // the source term is called once per stage; renormalize on the last one
+  if (gt_var.mass_renorm || gt_var.bz_ramp) {
+    // the source term is called once per stage; renormalize / ramp on the last one
     std::string integ = pin->GetString("time", "integrator");
+    if (gt_var.bz_ramp && integ == "rk4") {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "bz_ramp: rk4's last stage has gam0 + gam1 != 1 (third "
+                << "register); use rk2/rk3/imex" << std::endl;
+      exit(EXIT_FAILURE);
+    }
     if (integ == "rk1") {
       gt_var.nstages = 1;
     } else if (integ == "rk2" || integ == "imex2") {
@@ -733,6 +872,8 @@ void GravitoTurbSetField(ParameterInput *pin, MeshBlockPack *pmbp) {
   Real p0 = kpoly*std::pow(rho0, gamma);
   Real b0amp = (bcfg == 0) ? 0.0 : std::sqrt(2.0*p0/plasma_beta);
   Real kx = 2.0*M_PI/gt_var.lx;
+  // vertical: optional sinusoidal part of the net-flux field (Tsung et al. 2025, eq. 10)
+  Real bz_sin = (bcfg == 1) ? pin->GetOrAddReal("problem", "bz_sin_amp", 0.0) : 0.0;
   // toroidal_znf: b_nz whole wavelengths over the box height (zero net flux)
   auto &msize = pmbp->pmesh->mesh_size;
   int b_nz = (bcfg == 3) ? pin->GetOrAddInteger("problem", "b_nz", 1) : 1;
@@ -742,6 +883,7 @@ void GravitoTurbSetField(ParameterInput *pin, MeshBlockPack *pmbp) {
               << plasma_beta << ", B0 = " << b0amp << ", midplane v_A = "
               << b0amp/std::sqrt(rho0) << ", va_max = " << gt_var.va_max;
     if (bcfg == 3) std::cout << ", b_nz = " << b_nz;
+    if (bcfg == 1 && bz_sin != 0.0) std::cout << ", bz_sin_amp = " << bz_sin;
     std::cout << std::endl;
   }
   auto &indcs = pmbp->pmesh->mb_indcs;
@@ -756,7 +898,7 @@ void GravitoTurbSetField(ParameterInput *pin, MeshBlockPack *pmbp) {
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
     Real &x1min = size.d_view(m).x1min, &x1max = size.d_view(m).x1max;
     Real x1v = CellCenterX(i-is, nx1, x1min, x1max);
-    Real bz = (bcfg == 2) ? b0amp*sin(kx*x1v) : b0amp;
+    Real bz = (bcfg == 2) ? b0amp*sin(kx*x1v) : b0amp*(1.0 + bz_sin*sin(kx*x1v));
     Real by = 0.0;
     if (bcfg == 3) {  // By(z) only: divergence-free on the y faces
       Real &x3min = size.d_view(m).x3min, &x3max = size.d_view(m).x3max;
@@ -827,6 +969,23 @@ void GravitoTurbHistory(HistoryData *pdata, Mesh *pm) {
   const bool vafloor = mhd && (gv.va_max > 0.0);
   if (vafloor) {
     pdata->label[nvf] = "dm_vafloor";
+    pdata->nhist += 1;
+  }
+  const int ntc = pdata->nhist;     // de_tceil column
+  const bool tceil = (gv.temp_ceil > 0.0);
+  if (tceil) {
+    pdata->label[ntc] = "de_tceil";
+    pdata->nhist += 1;
+  }
+  const int nbr = pdata->nhist;     // bz_ramp column
+  if (gv.bz_ramp) {
+    pdata->label[nbr] = "bz_ramp";
+    pdata->nhist += 1;
+  }
+  const int ndd = pdata->nhist;     // dm_renorm_dense column (last, so the others keep
+  const bool rdense = gv.mass_renorm && (gv.renorm_rho_dense > 0.0);   // their places)
+  if (rdense) {
+    pdata->label[ndd] = "dm_renorm_dense";
     pdata->nhist += 1;
   }
 
@@ -957,25 +1116,82 @@ void GravitoTurbHistory(HistoryData *pdata, Mesh *pm) {
     pdata->hdata[nvf] = gt_var.dm_vafloor;
     gt_var.dm_vafloor = 0.0;
   }
+  if (tceil) {
+    pdata->hdata[ntc] = gt_var.de_tceil;   // per rank, summed by the output
+    gt_var.de_tceil = 0.0;
+  }
+  if (gv.bz_ramp) {
+    // the same on every rank, and the output sums the ranks: rank 0 only
+    Real f = (pm->time - gv.bz_ramp_t0)/(gv.bz_ramp_t1 - gv.bz_ramp_t0);
+    f = std::min(std::max(f, static_cast<Real>(0.0)), static_cast<Real>(1.0));
+    pdata->hdata[nbr] = (global_variable::my_rank == 0) ? gv.bz_ramp_b*f : 0.0;
+  }
+  if (rdense) {
+    // global, like dm_renorm: rank 0 only
+    pdata->hdata[ndd] = (global_variable::my_rank == 0) ? gt_var.dm_renorm_dense : 0.0;
+    gt_var.dm_renorm_dense = 0.0;
+  }
   return;
 }
 
 //----------------------------------------------------------------------------------------
 //! \fn void GravitoTurbUserSrcs()
 //! \brief The user source term, called after each RK stage's update: the Alfven floor
-//! (every stage, MHD with va_max > 0) and then the mass renormalization (last stage).
+//! (every stage, MHD with va_max > 0), the temperature ceiling (every stage,
+//! temp_ceil > 0), then the mass renormalization and the net-flux ramp (last stage; the
+//! ramp after the renormalization, which separates the field energy by the same bcc0).
 //! Ghost and coarse cells are refreshed by the boundary exchange and restriction that
 //! follow in the task list.
 
 void GravitoTurbUserSrcs(Mesh *pm, const Real bdt) {
   if (gt_var.mhd && gt_var.va_max > 0.0) GravitoTurbAlfvenFloor(pm);
-  if (!gt_var.mass_renorm) return;
+  if (gt_var.temp_ceil > 0.0) GravitoTurbTempCeiling(pm);
+  if (!gt_var.mass_renorm && !gt_var.bz_ramp) return;
   if (pm->ncycle != gt_var.renorm_cycle) {
     gt_var.renorm_cycle = pm->ncycle;
     gt_var.renorm_calls = 0;
   }
   gt_var.renorm_calls += 1;
-  if (gt_var.renorm_calls == gt_var.nstages) GravitoTurbRenormalizeMass(pm);
+  if (gt_var.renorm_calls != gt_var.nstages) return;
+  if (gt_var.mass_renorm) GravitoTurbRenormalizeMass(pm);
+  if (gt_var.bz_ramp) GravitoTurbRampNetFlux(pm);
+  return;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void GravitoTurbRampNetFlux()
+//! \brief Adds this cycle's share of the net-flux ramp (see the file header): dB on every
+//! active x3 face of both field registers, and Bz*dB + dB^2/2 to the total energy of
+//! every active cell.  Called on the last stage, after that stage's RK update of u0 and
+//! before its CT update; pm->time and pm->dt are the cycle's start time and step.
+
+void GravitoTurbRampNetFlux(Mesh *pm) {
+  const Real t0 = gt_var.bz_ramp_t0, t1 = gt_var.bz_ramp_t1;
+  auto frac = [=](Real t) {
+    Real f = (t - t0)/(t1 - t0);
+    return std::min(std::max(f, static_cast<Real>(0.0)), static_cast<Real>(1.0));
+  };
+  const Real db = gt_var.bz_ramp_b*(frac(pm->time + pm->dt) - frac(pm->time));
+  if (db == 0.0) return;
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &indcs = pm->mb_indcs;
+  int is = indcs.is, ie = indcs.ie;
+  int js = indcs.js, je = indcs.je;
+  int ks = indcs.ks, ke = indcs.ke;
+  auto &u0 = pmbp->pmhd->u0;
+  auto &bcc = pmbp->pmhd->bcc0;
+  auto &b0 = pmbp->pmhd->b0;
+  auto &b1 = pmbp->pmhd->b1;
+  par_for("gt_bzramp", DevExeSpace(), 0, (pmbp->nmb_thispack-1), ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    b0.x3f(m,k,j,i) += db;
+    b1.x3f(m,k,j,i) += db;
+    if (k == ke) {
+      b0.x3f(m,ke+1,j,i) += db;
+      b1.x3f(m,ke+1,j,i) += db;
+    }
+    u0(m,IEN,k,j,i) += bcc(m,IBZ,k,j,i)*db + 0.5*db*db;
+  });
   return;
 }
 
@@ -1025,29 +1241,145 @@ void GravitoTurbAlfvenFloor(Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn void GravitoTurbTempCeiling()
+//! \brief Caps the temperature of every active cell at P/rho = temp_ceil*cs0^2/gamma
+//! (see the file header) by removing internal energy; density, momenta and field are
+//! untouched.
+//! Kinetic energy from the stored momenta (the orbital-advection frame, as everywhere in
+//! u0); with MHD the magnetic energy is the cell-centred field of the last primitive
+//! recovery, as in the Alfven floor.
+
+void GravitoTurbTempCeiling(Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &indcs = pm->mb_indcs;
+  int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  int ni = indcs.nx1, nj = indcs.nx2, nk = indcs.nx3;
+  int nmkji = pmbp->nmb_thispack*nk*nj*ni;
+  auto &size = pmbp->pmb->mb_size;
+  auto &u0 = GasU0(pmbp);
+  const bool mhd = gt_var.mhd;
+  DvceArray5D<Real> bcc;
+  if (mhd) bcc = pmbp->pmhd->bcc0;
+  const Real gm1 = gt_var.gamma - 1.0;
+  const Real prho_max = gt_var.prho_max;
+  Real de = 0.0;
+  Kokkos::parallel_reduce("gt_tceil", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+  KOKKOS_LAMBDA(int idx, Real &lsum) {
+    int i = is + (idx % ni);
+    int j = js + ((idx/ni) % nj);
+    int k = ks + ((idx/(ni*nj)) % nk);
+    int m = idx/(ni*nj*nk);
+    Real den = u0(m,IDN,k,j,i);
+    if (den <= 0.0) return;
+    Real ekin = 0.5*(SQR(u0(m,IM1,k,j,i)) + SQR(u0(m,IM2,k,j,i)) +
+                     SQR(u0(m,IM3,k,j,i)))/den;
+    Real emag = 0.0;
+    if (mhd) {
+      emag = 0.5*(SQR(bcc(m,IBX,k,j,i)) + SQR(bcc(m,IBY,k,j,i)) + SQR(bcc(m,IBZ,k,j,i)));
+    }
+    Real eint = u0(m,IEN,k,j,i) - ekin - emag;
+    Real emax = den*prho_max/gm1;
+    if (eint > emax) {
+      u0(m,IEN,k,j,i) -= eint - emax;
+      lsum += (eint - emax)*size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
+    }
+  }, Kokkos::Sum<Real>(de));
+  gt_var.de_tceil += de;
+  return;
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn void GravitoTurbRenormalizeMass()
 //! \brief Multiplies every conserved variable in the active cells by M_target/M (see the
-//! file header); with MHD the field and its energy are left alone.  Acts at the last RK
-//! stage of each cycle (GravitoTurbUserSrcs).
+//! file header); with MHD the field and its energy are left alone.  With
+//! mass_renorm_skip_dense only the cells at rho <= mass_renorm_rho_dense are multiplied,
+//! by (M_target - M_dense)/(M - M_dense).  Acts at the last RK stage of each cycle
+//! (GravitoTurbUserSrcs).
 
 void GravitoTurbRenormalizeMass(Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   Real mgas = TotalGasMass(pmbp);
   if (mgas <= 0.0) return;
   Real fac = gt_var.mass_target/mgas;
+  const Real rho_d = gt_var.renorm_rho_dense;
+  const bool skip = gt_var.renorm_skip_dense;
+  if (rho_d > 0.0) {
+    Real mdense = TotalGasMass(pmbp, rho_d);
+    if (skip) {
+      Real mthin = mgas - mdense;
+      if (mthin <= 0.0 || gt_var.mass_target <= mdense) return;   // nothing to rescale
+      fac = (gt_var.mass_target - mdense)/mthin;
+    } else {
+      gt_var.dm_renorm_dense += (fac - 1.0)*mdense;
+    }
+  }
   gt_var.dm_renorm += gt_var.mass_target - mgas;
 
   auto &indcs = pm->mb_indcs;
   int is = indcs.is, ie = indcs.ie;
   int js = indcs.js, je = indcs.je;
   int ks = indcs.ks, ke = indcs.ke;
+  if (gt_var.renorm_gauss && gt_var.mass_target > mgas) {
+    // Tsung et al. 2025: drho = A exp(-z^2/h^2), A = (M_target - M)/sum(exp(-z^2/h^2) dV)
+    int nk = indcs.nx3, nj = indcs.nx2, ni = indcs.nx1;
+    int nmkji = pmbp->nmb_thispack*nk*nj*ni;
+    auto &size = pmbp->pmb->mb_size;
+    const Real ih2 = 1.0/SQR(gt_var.renorm_h);
+    Real wsum = 0.0;
+    Kokkos::parallel_reduce("gt_renorm_w", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+    KOKKOS_LAMBDA(int idx, Real &lsum) {
+      int k = ks + ((idx/(ni*nj)) % nk);
+      int m = idx/(ni*nj*nk);
+      Real z = CellCenterX(k-ks, nk, size.d_view(m).x3min, size.d_view(m).x3max);
+      lsum += exp(-z*z*ih2)*size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
+    }, Kokkos::Sum<Real>(wsum));
+#if MPI_PARALLEL_ENABLED
+    MPI_Allreduce(MPI_IN_PLACE, &wsum, 1, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+#endif
+    if (wsum <= 0.0) return;
+    const Real amp = (gt_var.mass_target - mgas)/wsum;
+    const bool mhd = gt_var.mhd;
+    const int nfl = mhd ? pmbp->pmhd->nmhd : pmbp->phydro->nhydro;
+    const int nvar = nfl + (mhd ? pmbp->pmhd->nscalars : pmbp->phydro->nscalars);
+    const bool ideal = mhd ? pmbp->pmhd->peos->eos_data.is_ideal
+                           : pmbp->phydro->peos->eos_data.is_ideal;
+    auto &u0 = GasU0(pmbp);
+    auto &w0 = GasW0(pmbp);
+    // The added mass gets the cell's velocity (u0) and specific internal energy.  The
+    // latter is taken from the primitives (w0, start of this stage), NOT from
+    // E - KE - B^2/2: in the magnetically dominated corona (e_int ~ 1e-3 B^2/2 at t = 0)
+    // that difference, with the field of the previous primitive recovery, has large
+    // relative errors, which a cell-dependent factor 1 + drho/rho would amplify.
+    par_for("gt_renorm_gauss", DevExeSpace(), 0, (pmbp->nmb_thispack-1),
+            ks, ke, js, je, is, ie,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      Real den = u0(m,IDN,k,j,i);
+      if (den <= 0.0) return;
+      Real z = CellCenterX(k-ks, nk, size.d_view(m).x3min, size.d_view(m).x3max);
+      Real drho = amp*exp(-z*z*ih2);
+      Real v1 = u0(m,IM1,k,j,i)/den, v2 = u0(m,IM2,k,j,i)/den, v3 = u0(m,IM3,k,j,i)/den;
+      if (ideal) {
+        Real espec = w0(m,IEN,k,j,i)/w0(m,IDN,k,j,i);
+        u0(m,IEN,k,j,i) += drho*(espec + 0.5*(v1*v1 + v2*v2 + v3*v3));
+      }
+      u0(m,IM1,k,j,i) += drho*v1;
+      u0(m,IM2,k,j,i) += drho*v2;
+      u0(m,IM3,k,j,i) += drho*v3;
+      Real f = 1.0 + drho/den;
+      for (int n=nfl; n<nvar; ++n) u0(m,n,k,j,i) *= f;   // scalars keep concentration
+      u0(m,IDN,k,j,i) = den + drho;
+    });
+    return;
+  }
   if (!gt_var.mhd) {
     int nvar = pmbp->phydro->nhydro + pmbp->phydro->nscalars;
     auto &u0 = pmbp->phydro->u0;
-    par_for("gt_renorm", DevExeSpace(), 0, (pmbp->nmb_thispack-1), 0, nvar-1,
+    // one thread per cell (the density test must see the density before it is scaled)
+    par_for("gt_renorm", DevExeSpace(), 0, (pmbp->nmb_thispack-1),
             ks, ke, js, je, is, ie,
-    KOKKOS_LAMBDA(int m, int n, int k, int j, int i) {
-      u0(m,n,k,j,i) *= fac;
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      if (skip && u0(m,IDN,k,j,i) > rho_d) return;
+      for (int n=0; n<nvar; ++n) u0(m,n,k,j,i) *= fac;
     });
   } else {
     int nvar = pmbp->pmhd->nmhd + pmbp->pmhd->nscalars;
@@ -1056,6 +1388,7 @@ void GravitoTurbRenormalizeMass(Mesh *pm) {
     par_for("gt_renorm_mhd", DevExeSpace(), 0, (pmbp->nmb_thispack-1),
             ks, ke, js, je, is, ie,
     KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      if (skip && u0(m,IDN,k,j,i) > rho_d) return;
       Real emag = 0.5*(SQR(bcc(m,IBX,k,j,i)) + SQR(bcc(m,IBY,k,j,i)) +
                        SQR(bcc(m,IBZ,k,j,i)));
       for (int n=0; n<nvar; ++n) {
