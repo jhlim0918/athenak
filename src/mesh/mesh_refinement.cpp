@@ -162,6 +162,7 @@ void MeshRefinement::AdaptiveMeshRefinement(Driver *pdriver, ParameterInput *pin
 
   // Refine/derefine mesh and evolved data, set boundary conditions/timestep on new mesh
   if (nnew != 0 || ndel != 0) { // at least one (de)refinement flagged
+    if (pmy_mesh->pzoom != nullptr) pmy_mesh->pzoom->StoreZoomRegion();
     RedistAndRefineMeshBlocks(pin, nnew, ndel);
 
         // shearing box: 2:1 balancing may have propagated refinement to the x1 boundary
@@ -191,6 +192,7 @@ void MeshRefinement::AdaptiveMeshRefinement(Driver *pdriver, ParameterInput *pin
     }
 
     pdriver->InitBoundaryValuesAndPrimitives(pmy_mesh);
+    if (pmy_mesh->pzoom != nullptr) pmy_mesh->pzoom->ApplyZoomRegion(pdriver);
 
     if (pmbp->pmhd != nullptr) {
       SyncSharedFacesAMR(pmbp->pmhd->b0);
@@ -259,6 +261,9 @@ void MeshRefinement::CheckForRefinement(MeshBlockPack* pmbp) {
         break;
       case RefCritMethod::location:
         pmrc->CheckLocation(pmbp, *it);
+        break;
+      case RefCritMethod::cyclic_zoom:
+        pmrc->CheckCyclicZoom(pmbp);
         break;
       case RefCritMethod::user:
         pmy_mesh->pgen->user_ref_func(pmbp);

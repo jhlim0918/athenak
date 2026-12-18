@@ -223,6 +223,8 @@ class Multigrid {
   void AllocateShearPlanes();
   void FillShearGhostPack(Real qomt, ReconstructionMethod order);
   Real CalculateDefectNorm(MGNormType nrm, int n);
+  Real CalculateSourceNorm(MGNormType nrm, int n);
+  Real LevelNorm(DualArray5D<Real> &arr, MGNormType nrm, int n);
   Real CalculateAverage(MGVariable type);
   Real CalculateTotal(MGVariable type, int n);
   void SubtractAverage(MGVariable type, int n, Real ave);
@@ -408,7 +410,7 @@ class MultigridDriver {
        std::vector<Real> &cbuf, std::vector<Real> &cbufold,
        int nvar, int un_nc, const LogicalLocation &loc,
        int ox1, int ox2, int ox3, bool folddata);
-  void ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf);
+  void ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf, bool fold = false);
 
   // physics-dependent octet operations (virtual, overridden in derived drivers)
   virtual void SmoothOctet(MGOctet &oct, int rlev, int color) = 0;
@@ -475,6 +477,8 @@ class MultigridDriver {
 
   virtual void SolveCoarsestGrid();
   Real CalculateDefectNorm(MGNormType nrm, int n);
+  Real CalculateSourceNorm(MGNormType nrm, int n);
+  Real GlobalNorm(Real local, MGNormType nrm);
   void CalculateMatrix(Real dt);
   Multigrid* FindMultigrid(int tgid);
   // shear-periodic x1 support (Phase 1: uniform grid; Phase 2b: boundary annuli)
@@ -616,7 +620,8 @@ class MultigridDriver {
 
 struct MGPerLevelIndcs {
   MeshBufferIndcs isame, icoar, ifine;
-  int isame_ndat, icoar_ndat, ifine_ndat;
+  // zero where ComputePerLevelIndices() leaves them unset; buffer sizing reads all three
+  int isame_ndat = 0, icoar_ndat = 0, ifine_ndat = 0;
 };
 
 class MultigridBoundaryValues : public MeshBoundaryValuesCC {

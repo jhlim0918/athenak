@@ -1182,6 +1182,27 @@ KOKKOS_INLINE_FUNCTION
 int FCQuadStencilStart(const int t, const int lo, const int hi) {
   return (t == lo) ? t : ((t == hi) ? t - 2 : t - 1);
 }
+
+//! \brief Map neighbour slot s in [0,56) to direction (ox1,ox2,ox3) and sub-face (f1,f2)
+KOKKOS_INLINE_FUNCTION
+void FCNeighborSlot(int s, int &ox1, int &ox2, int &ox3, int &f1, int &f2, int &nface) {
+  for (int k = -1; k <= 1; ++k) {
+    for (int j = -1; j <= 1; ++j) {
+      for (int i = -1; i <= 1; ++i) {
+        if (i == 0 && j == 0 && k == 0) continue;
+        int nf = (i != 0 ? 1 : 0) + (j != 0 ? 1 : 0) + (k != 0 ? 1 : 0);
+        int n1 = (nf <= 2) ? 2 : 1;  // sub-faces along f1
+        int n2 = (nf == 1) ? 2 : 1;  // sub-faces along f2
+        if (s < n1*n2) {
+          ox1 = i; ox2 = j; ox3 = k; f2 = s/n1; f1 = s%n1; nface = nf;
+          return;
+        }
+        s -= n1*n2;
+      }
+    }
+  }
+  ox1 = ox2 = ox3 = f1 = f2 = nface = 0;  // unreachable for s in [0,56)
+}
 }  // namespace
 
 //----------------------------------------------------------------------------------------
@@ -1232,319 +1253,360 @@ TaskStatus MultigridBoundaryValues::ProlongateFCMG(DvceArray5D<Real> &u) {
   constexpr Real qfc = 8.0/15.0, qf1 = 2.0/3.0, qf2 = -0.2;
   constexpr Real qcc = -1.0/15.0, qcd = -1.0/30.0;
 
-  Kokkos::parallel_for("ProlongateFCMG",
-    Kokkos::RangePolicy<DevExeSpace>(0, nmb),
-    KOKKOS_LAMBDA(const int m) {
+  // One team per MeshBlock, one thread per neighbour slot: slots write disjoint ghosts.
+  // Loop order within a slot matters for the finer-face correction when mg_nghost > 1.
+  par_for_outer("ProlongateFCMG", DevExeSpace(), 0, 0, 0, nmb-1,
+    KOKKOS_LAMBDA(TeamMember_t tmember, const int m) {
       int m_lev = mblev_d(m);
       int child_x = fc_cx(m);
       int child_y = fc_cy(m);
       int child_z = fc_cz(m);
 
-      for (int ox3 = -1; ox3 <= 1; ++ox3) {
-        for (int ox2 = -1; ox2 <= 1; ++ox2) {
-          for (int ox1 = -1; ox1 <= 1; ++ox1) {
-            if (ox1 == 0 && ox2 == 0 && ox3 == 0) continue;
-            int nface = (ox1!=0?1:0) + (ox2!=0?1:0) + (ox3!=0?1:0);
-            int f2_max = (nface == 1) ? 1 : 0;
-            int f1_max = (nface <= 2) ? 1 : 0;
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(tmember, 56), [&](const int s) {
+        int ox1, ox2, ox3, f1, f2, nface;
+        FCNeighborSlot(s, ox1, ox2, ox3, f1, f2, nface);
+        int n = NeighborIndex(ox1, ox2, ox3, f1, f2);
+        if (n < 0 || n >= 56) return;
+        if (nghbr_d(m, n).gid < 0) return;
+        int nlev = nghbr_d(m, n).lev;
 
-            for (int f2 = 0; f2 <= f2_max; ++f2) {
-              for (int f1 = 0; f1 <= f1_max; ++f1) {
-                int n = NeighborIndex(ox1, ox2, ox3, f1, f2);
-                if (n < 0 || n >= 56) continue;
-                if (nghbr_d(m, n).gid < 0) continue;
-                int nlev = nghbr_d(m, n).lev;
+        // From finer face neighbor: apply FC correction.
+        // Ghost cells already contain restricted face avg from unpack.
+        if (nlev > m_lev && nface == 1) {
+          int oi = (ox1 < 0) ? 1 : (ox1 > 0) ? -1 : 0;
+          int oj = (ox2 < 0) ? 1 : (ox2 > 0) ? -1 : 0;
+          int ok = (ox3 < 0) ? 1 : (ox3 > 0) ? -1 : 0;
 
-                // From finer face neighbor: apply FC correction.
-                // Ghost cells already contain restricted face avg from unpack.
-                if (nlev > m_lev && nface == 1) {
-                  int oi = (ox1 < 0) ? 1 : (ox1 > 0) ? -1 : 0;
-                  int oj = (ox2 < 0) ? 1 : (ox2 > 0) ? -1 : 0;
-                  int ok = (ox3 < 0) ? 1 : (ox3 > 0) ? -1 : 0;
+          int sub_x = 0, sub_y = 0, sub_z = 0;
+          if (ox1 != 0) {
+            sub_y = f1; sub_z = f2;
+          } else if (ox2 != 0) {
+            sub_x = f1; sub_z = f2;
+          } else {
+            sub_x = f1; sub_y = f2;
+          }
 
-                  int sub_x = 0, sub_y = 0, sub_z = 0;
-                  if (ox1 != 0) {
-                    sub_y = f1; sub_z = f2;
-                  } else if (ox2 != 0) {
-                    sub_x = f1; sub_z = f2;
-                  } else {
-                    sub_x = f1; sub_y = f2;
-                  }
+          int gis, gie, gjs, gje, gks, gke;
+          if (ox1 < 0) {
+            gis = 0; gie = ngh_l - 1;
+          } else if (ox1 > 0) {
+            gis = ngh_l + ncells_l;
+            gie = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gis = ngh_l + sub_x*half;
+            gie = ngh_l + sub_x*half + half - 1;
+          }
+          if (ox2 < 0) {
+            gjs = 0; gje = ngh_l - 1;
+          } else if (ox2 > 0) {
+            gjs = ngh_l + ncells_l;
+            gje = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gjs = ngh_l + sub_y*half;
+            gje = ngh_l + sub_y*half + half - 1;
+          }
+          if (ox3 < 0) {
+            gks = 0; gke = ngh_l - 1;
+          } else if (ox3 > 0) {
+            gks = ngh_l + ncells_l;
+            gke = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gks = ngh_l + sub_z*half;
+            gke = ngh_l + sub_z*half + half - 1;
+          }
 
-                  int gis, gie, gjs, gje, gks, gke;
-                  if (ox1 < 0) {
-                    gis = 0; gie = ngh_l - 1;
-                  } else if (ox1 > 0) {
-                    gis = ngh_l + ncells_l;
-                    gie = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gis = ngh_l + sub_x*half;
-                    gie = ngh_l + sub_x*half + half - 1;
-                  }
-                  if (ox2 < 0) {
-                    gjs = 0; gje = ngh_l - 1;
-                  } else if (ox2 > 0) {
-                    gjs = ngh_l + ncells_l;
-                    gje = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gjs = ngh_l + sub_y*half;
-                    gje = ngh_l + sub_y*half + half - 1;
-                  }
-                  if (ox3 < 0) {
-                    gks = 0; gke = ngh_l - 1;
-                  } else if (ox3 > 0) {
-                    gks = ngh_l + ncells_l;
-                    gke = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gks = ngh_l + sub_z*half;
-                    gke = ngh_l + sub_z*half + half - 1;
-                  }
-
-                  if (quad) {
-                    // ghost holds (2/3) A1 + (2/5) A2 (FillCoarseMG, quadratic). The
-                    // transverse second differences of the interior layer c1 use the
-                    // fine side's stencils: centred, one-sided at this block's edges.
-                    const int lo = ngh_l, hi = ngh_l + ncells_l - 1;
-                    for (int v = 0; v < nvar_l; ++v) {
-                      for (int gk = gks; gk <= gke; ++gk) {
-                        for (int gj = gjs; gj <= gje; ++gj) {
-                          for (int gi = gis; gi <= gie; ++gi) {
-                            const int ck = gk+ok, cj = gj+oj, ci = gi+oi;
-                            Real d2 = 0.0;
-                            if (ox1 == 0) {
-                              int t = FCQuadStencilStart(ci, lo, hi);
-                              d2 += u(m,v,ck,cj,t) - 2.0*u(m,v,ck,cj,t+1)
-                                  + u(m,v,ck,cj,t+2);
-                            }
-                            if (ox2 == 0) {
-                              int t = FCQuadStencilStart(cj, lo, hi);
-                              d2 += u(m,v,ck,t,ci) - 2.0*u(m,v,ck,t+1,ci)
-                                  + u(m,v,ck,t+2,ci);
-                            }
-                            if (ox3 == 0) {
-                              int t = FCQuadStencilStart(ck, lo, hi);
-                              d2 += u(m,v,t,cj,ci) - 2.0*u(m,v,t+1,cj,ci)
-                                  + u(m,v,t+2,cj,ci);
-                            }
-                            u(m,v,gk,gj,gi) = qcc*u(m,v,ck,cj,ci) + u(m,v,gk,gj,gi)
-                                            + qcd*d2;
-                          }
-                        }
-                      }
+          if (quad) {
+            // ghost holds (2/3) A1 + (2/5) A2 (FillCoarseMG, quadratic). The
+            // transverse second differences of the interior layer c1 use the
+            // fine side's stencils: centred, one-sided at this block's edges.
+            const int lo = ngh_l, hi = ngh_l + ncells_l - 1;
+            for (int v = 0; v < nvar_l; ++v) {
+              for (int gk = gks; gk <= gke; ++gk) {
+                for (int gj = gjs; gj <= gje; ++gj) {
+                  for (int gi = gis; gi <= gie; ++gi) {
+                    const int ck = gk+ok, cj = gj+oj, ci = gi+oi;
+                    Real d2 = 0.0;
+                    if (ox1 == 0) {
+                      int t = FCQuadStencilStart(ci, lo, hi);
+                      d2 += u(m,v,ck,cj,t) - 2.0*u(m,v,ck,cj,t+1)
+                          + u(m,v,ck,cj,t+2);
                     }
-                    continue;
-                  }
-                  for (int v = 0; v < nvar_l; ++v) {
-                    for (int gk = gks; gk <= gke; ++gk) {
-                      for (int gj = gjs; gj <= gje; ++gj) {
-                        for (int gi = gis; gi <= gie; ++gi) {
-                          Real avg = u(m,v,gk,gj,gi);
-                          u(m,v,gk,gj,gi) =
-                              ot*(4.0*avg
-                              - u(m,v,gk+ok,gj+oj,gi+oi));
-                        }
-                      }
+                    if (ox2 == 0) {
+                      int t = FCQuadStencilStart(cj, lo, hi);
+                      d2 += u(m,v,ck,t,ci) - 2.0*u(m,v,ck,t+1,ci)
+                          + u(m,v,ck,t+2,ci);
                     }
+                    if (ox3 == 0) {
+                      int t = FCQuadStencilStart(ck, lo, hi);
+                      d2 += u(m,v,t,cj,ci) - 2.0*u(m,v,t+1,cj,ci)
+                          + u(m,v,t+2,cj,ci);
+                    }
+                    u(m,v,gk,gj,gi) = qcc*u(m,v,ck,cj,ci) + u(m,v,gk,gj,gi)
+                                    + qcd*d2;
                   }
-                  continue;
                 }
+              }
+            }
+            return;
+          }
+          for (int v = 0; v < nvar_l; ++v) {
+            for (int gk = gks; gk <= gke; ++gk) {
+              for (int gj = gjs; gj <= gje; ++gj) {
+                for (int gi = gis; gi <= gie; ++gi) {
+                  Real avg = u(m,v,gk,gj,gi);
+                  u(m,v,gk,gj,gi) =
+                      ot*(4.0*avg
+                      - u(m,v,gk+ok,gj+oj,gi+oi));
+                }
+              }
+            }
+          }
+          return;
+        }
 
-                if (nlev >= m_lev) continue;
+        if (nlev >= m_lev) return;
 
-                // Face neighbor from coarser: flux-conserving prolongation
-                // from coarse_buf_ into fine ghost cells of u
-                if (nface == 1 && quad) {
-                  // Quadratic fine ghosts. The received coarse patch spans half cells
-                  // plus ngh halo cells on the parity side (f = 0: above, f = 1: below)
-                  // in each transverse direction (a = first, b = second transverse
-                  // index; (f1, f2) = this block's child parity in (a, b)).
-                  const int tlo = ngh_l, thi = ngh_l + half - 1;
-                  int fig, fi, fi2, si;   // normal: ghost, f1, f2, coarse layer
-                  int nrm = ngh_l + ncells_l;   // ghost index on the + side
-                  int oxn = (ox1 != 0) ? ox1 : ((ox2 != 0) ? ox2 : ox3);
-                  fig = (oxn < 0) ? ngh_l - 1 : nrm;
-                  fi  = (oxn < 0) ? ngh_l : nrm - 1;
-                  fi2 = fi - oxn;
-                  si  = (oxn < 0) ? ngh_l - 1 : ngh_l + half;
-                  for (int v = 0; v < nvar_l; ++v) {
-                    for (int sb = tlo; sb <= thi; ++sb) {
-                      for (int sa = tlo; sa <= thi; ++sa) {
-                        bool am = (sa > tlo || f1 == 1), ap = (sa < thi || f1 == 0);
-                        bool bm = (sb > tlo || f2 == 1), bp = (sb < thi || f2 == 0);
-                        int ca = am ? (ap ? 1 : 2) : 0;
-                        int cb = bm ? (bp ? 1 : 2) : 0;
-                        Real w[3][3];
-                        for (int ia = 0; ia < 3; ++ia) {
-                          for (int ib = 0; ib < 3; ++ib) {
-                            int ta = sa + ia - ca, tb = sb + ib - cb;
-                            if (ox1 != 0) {
-                              w[ia][ib] = cbuf(m,v,tb,ta,si);
-                            } else if (ox2 != 0) {
-                              w[ia][ib] = cbuf(m,v,tb,si,ta);
-                            } else {
-                              w[ia][ib] = cbuf(m,v,si,tb,ta);
-                            }
-                          }
-                        }
-                        Real ct[2][2];
-                        FCQuadCoarseAtGhosts(w, ca, cb, ct);
-                        int fa = ngh_l + 2*(sa - tlo);
-                        int fb = ngh_l + 2*(sb - tlo);
-                        for (int ib = 0; ib < 2; ++ib) {
-                          for (int ia = 0; ia < 2; ++ia) {
-                            int a = fa + ia, b = fb + ib;
-                            if (ox1 != 0) {
-                              u(m,v,b,a,fig) = qfc*ct[ib][ia] + qf1*u(m,v,b,a,fi)
-                                             + qf2*u(m,v,b,a,fi2);
-                            } else if (ox2 != 0) {
-                              u(m,v,b,fig,a) = qfc*ct[ib][ia] + qf1*u(m,v,b,fi,a)
-                                             + qf2*u(m,v,b,fi2,a);
-                            } else {
-                              u(m,v,fig,b,a) = qfc*ct[ib][ia] + qf1*u(m,v,fi,b,a)
-                                             + qf2*u(m,v,fi2,b,a);
-                            }
-                          }
-                        }
-                      }
+        // Face neighbor from coarser: flux-conserving prolongation
+        // from coarse_buf_ into fine ghost cells of u
+        if (nface == 1 && quad) {
+          // Quadratic fine ghosts. The received coarse patch spans half cells
+          // plus ngh halo cells on the parity side (f = 0: above, f = 1: below)
+          // in each transverse direction (a = first, b = second transverse
+          // index; (f1, f2) = this block's child parity in (a, b)).
+          const int tlo = ngh_l, thi = ngh_l + half - 1;
+          int fig, fi, fi2, si;   // normal: ghost, f1, f2, coarse layer
+          int nrm = ngh_l + ncells_l;   // ghost index on the + side
+          int oxn = (ox1 != 0) ? ox1 : ((ox2 != 0) ? ox2 : ox3);
+          fig = (oxn < 0) ? ngh_l - 1 : nrm;
+          fi  = (oxn < 0) ? ngh_l : nrm - 1;
+          fi2 = fi - oxn;
+          si  = (oxn < 0) ? ngh_l - 1 : ngh_l + half;
+          for (int v = 0; v < nvar_l; ++v) {
+            for (int sb = tlo; sb <= thi; ++sb) {
+              for (int sa = tlo; sa <= thi; ++sa) {
+                bool am = (sa > tlo || f1 == 1), ap = (sa < thi || f1 == 0);
+                bool bm = (sb > tlo || f2 == 1), bp = (sb < thi || f2 == 0);
+                int ca = am ? (ap ? 1 : 2) : 0;
+                int cb = bm ? (bp ? 1 : 2) : 0;
+                Real w[3][3];
+                for (int ia = 0; ia < 3; ++ia) {
+                  for (int ib = 0; ib < 3; ++ib) {
+                    int ta = sa + ia - ca, tb = sb + ib - cb;
+                    if (ox1 != 0) {
+                      w[ia][ib] = cbuf(m,v,tb,ta,si);
+                    } else if (ox2 != 0) {
+                      w[ia][ib] = cbuf(m,v,tb,si,ta);
+                    } else {
+                      w[ia][ib] = cbuf(m,v,si,tb,ta);
                     }
                   }
-                } else if (nface == 1) {
-                  if (ox1 != 0) {
-                    int fig = (ox1 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
-                    int fi  = (ox1 < 0) ? ngh_l : ngh_l + ncells_l - 1;
-                    int si  = (ox1 < 0) ? ngh_l - 1 : ngh_l + half;
-                    int sj0 = ngh_l;
-                    int sk0 = ngh_l;
-                    for (int v = 0; v < nvar_l; ++v) {
-                      for (int sk = sk0; sk < sk0 + half; ++sk) {
-                        for (int sj = sj0; sj < sj0 + half; ++sj) {
-                          int fj = ngh_l + 2*(sj - sj0);
-                          int fk = ngh_l + 2*(sk - sk0);
-                          Real cc = cbuf(m,v,sk,sj,si);
-                          // transverse slopes: the received coarse buffer holds ngh halo
-                          // cells on the side of the parent's interior (parity f = 0: above,
-                          // f = 1: below; icoar recv extents), so only the other edge needs a
-                          // one-sided slope. Quarter-cell offset = slope/4 per coarse cell.
-                          int sjm = (sj > ngh_l || f1 == 1) ? sj-1 : sj;
-                          int sjp = (sj < ngh_l+half-1 || f1 == 0) ? sj+1 : sj;
-                          int skm = (sk > ngh_l || f2 == 1) ? sk-1 : sk;
-                          int skp = (sk < ngh_l+half-1 || f2 == 0) ? sk+1 : sk;
-                          Real gy = 0.25*(cbuf(m,v,sk,sjp,si)-cbuf(m,v,sk,sjm,si))/(sjp-sjm);
-                          Real gz = 0.25*(cbuf(m,v,skp,sj,si)-cbuf(m,v,skm,sj,si))/(skp-skm);
-                          u(m,v,fk  ,fj  ,fig)=ot*(2.0*(cc-gy-gz)+u(m,v,fk  ,fj  ,fi));
-                          u(m,v,fk  ,fj+1,fig)=ot*(2.0*(cc+gy-gz)+u(m,v,fk  ,fj+1,fi));
-                          u(m,v,fk+1,fj  ,fig)=ot*(2.0*(cc-gy+gz)+u(m,v,fk+1,fj  ,fi));
-                          u(m,v,fk+1,fj+1,fig)=ot*(2.0*(cc+gy+gz)+u(m,v,fk+1,fj+1,fi));
-                        }
-                      }
-                    }
-                  } else if (ox2 != 0) {
-                    int fjg = (ox2 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
-                    int fj  = (ox2 < 0) ? ngh_l : ngh_l + ncells_l - 1;
-                    int sj  = (ox2 < 0) ? ngh_l - 1 : ngh_l + half;
-                    int si0 = ngh_l;
-                    int sk0 = ngh_l;
-                    for (int v = 0; v < nvar_l; ++v) {
-                      for (int sk = sk0; sk < sk0 + half; ++sk) {
-                        for (int si = si0; si < si0 + half; ++si) {
-                          int fi = ngh_l + 2*(si - si0);
-                          int fk = ngh_l + 2*(sk - sk0);
-                          Real cc = cbuf(m,v,sk,sj,si);
-                          int sim = (si > ngh_l || f1 == 1) ? si-1 : si;
-                          int sip = (si < ngh_l+half-1 || f1 == 0) ? si+1 : si;
-                          int skm = (sk > ngh_l || f2 == 1) ? sk-1 : sk;
-                          int skp = (sk < ngh_l+half-1 || f2 == 0) ? sk+1 : sk;
-                          Real gx = 0.25*(cbuf(m,v,sk,sj,sip)-cbuf(m,v,sk,sj,sim))/(sip-sim);
-                          Real gz = 0.25*(cbuf(m,v,skp,sj,si)-cbuf(m,v,skm,sj,si))/(skp-skm);
-                          u(m,v,fk  ,fjg,fi  )=ot*(2.0*(cc-gx-gz)+u(m,v,fk  ,fj,fi  ));
-                          u(m,v,fk  ,fjg,fi+1)=ot*(2.0*(cc+gx-gz)+u(m,v,fk  ,fj,fi+1));
-                          u(m,v,fk+1,fjg,fi  )=ot*(2.0*(cc-gx+gz)+u(m,v,fk+1,fj,fi  ));
-                          u(m,v,fk+1,fjg,fi+1)=ot*(2.0*(cc+gx+gz)+u(m,v,fk+1,fj,fi+1));
-                        }
-                      }
-                    }
-                  } else {
-                    int fkg = (ox3 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
-                    int fk  = (ox3 < 0) ? ngh_l : ngh_l + ncells_l - 1;
-                    int sk  = (ox3 < 0) ? ngh_l - 1 : ngh_l + half;
-                    int si0 = ngh_l;
-                    int sj0 = ngh_l;
-                    for (int v = 0; v < nvar_l; ++v) {
-                      for (int sj = sj0; sj < sj0 + half; ++sj) {
-                        for (int si = si0; si < si0 + half; ++si) {
-                          int fi = ngh_l + 2*(si - si0);
-                          int fj = ngh_l + 2*(sj - sj0);
-                          Real cc = cbuf(m,v,sk,sj,si);
-                          int sim = (si > ngh_l || f1 == 1) ? si-1 : si;
-                          int sip = (si < ngh_l+half-1 || f1 == 0) ? si+1 : si;
-                          int sjm = (sj > ngh_l || f2 == 1) ? sj-1 : sj;
-                          int sjp = (sj < ngh_l+half-1 || f2 == 0) ? sj+1 : sj;
-                          Real gx = 0.25*(cbuf(m,v,sk,sj,sip)-cbuf(m,v,sk,sj,sim))/(sip-sim);
-                          Real gy = 0.25*(cbuf(m,v,sk,sjp,si)-cbuf(m,v,sk,sjm,si))/(sjp-sjm);
-                          u(m,v,fkg,fj  ,fi  )=ot*(2.0*(cc-gx-gy)+u(m,v,fk,fj  ,fi  ));
-                          u(m,v,fkg,fj  ,fi+1)=ot*(2.0*(cc+gx-gy)+u(m,v,fk,fj  ,fi+1));
-                          u(m,v,fkg,fj+1,fi  )=ot*(2.0*(cc-gx+gy)+u(m,v,fk,fj+1,fi  ));
-                          u(m,v,fkg,fj+1,fi+1)=ot*(2.0*(cc+gx+gy)+u(m,v,fk,fj+1,fi+1));
-                        }
-                      }
-                    }
-                  }
-                } else {
-                  int gis, gie, gjs, gje, gks, gke;
-                  if (ox1 < 0) {
-                    gis = 0; gie = ngh_l - 1;
-                  } else if (ox1 > 0) {
-                    gis = ngh_l + ncells_l;
-                    gie = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gis = ngh_l;
-                    gie = ngh_l + ncells_l - 1;
-                  }
-                  if (ox2 < 0) {
-                    gjs = 0; gje = ngh_l - 1;
-                  } else if (ox2 > 0) {
-                    gjs = ngh_l + ncells_l;
-                    gje = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gjs = ngh_l;
-                    gje = ngh_l + ncells_l - 1;
-                  }
-                  if (ox3 < 0) {
-                    gks = 0; gke = ngh_l - 1;
-                  } else if (ox3 > 0) {
-                    gks = ngh_l + ncells_l;
-                    gke = ngh_l + ncells_l + ngh_l - 1;
-                  } else {
-                    gks = ngh_l;
-                    gke = ngh_l + ncells_l - 1;
-                  }
-
-                  for (int v = 0; v < nvar_l; ++v) {
-                    for (int gk = gks; gk <= gke; ++gk) {
-                      for (int gj = gjs; gj <= gje; ++gj) {
-                        for (int gi = gis; gi <= gie; ++gi) {
-                          int ci, cj, ck;
-                          if (ox1 < 0)      ci = ngh_l - 1;
-                          else if (ox1 > 0) ci = ngh_l + half;
-                          else              ci = ngh_l + (gi - ngh_l)/2;
-                          if (ox2 < 0)      cj = ngh_l - 1;
-                          else if (ox2 > 0) cj = ngh_l + half;
-                          else              cj = ngh_l + (gj - ngh_l)/2;
-                          if (ox3 < 0)      ck = ngh_l - 1;
-                          else if (ox3 > 0) ck = ngh_l + half;
-                          else              ck = ngh_l + (gk - ngh_l)/2;
-
-                          u(m, v, gk, gj, gi) = cbuf(m, v, ck, cj, ci);
-                        }
-                      }
+                }
+                Real ct[2][2];
+                FCQuadCoarseAtGhosts(w, ca, cb, ct);
+                int fa = ngh_l + 2*(sa - tlo);
+                int fb = ngh_l + 2*(sb - tlo);
+                for (int ib = 0; ib < 2; ++ib) {
+                  for (int ia = 0; ia < 2; ++ia) {
+                    int a = fa + ia, b = fb + ib;
+                    if (ox1 != 0) {
+                      u(m,v,b,a,fig) = qfc*ct[ib][ia] + qf1*u(m,v,b,a,fi)
+                                     + qf2*u(m,v,b,a,fi2);
+                    } else if (ox2 != 0) {
+                      u(m,v,b,fig,a) = qfc*ct[ib][ia] + qf1*u(m,v,b,fi,a)
+                                     + qf2*u(m,v,b,fi2,a);
+                    } else {
+                      u(m,v,fig,b,a) = qfc*ct[ib][ia] + qf1*u(m,v,fi,b,a)
+                                     + qf2*u(m,v,fi2,b,a);
                     }
                   }
                 }
               }
             }
           }
+        } else if (nface == 1) {
+          if (ox1 != 0) {
+            int fig = (ox1 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
+            int fi  = (ox1 < 0) ? ngh_l : ngh_l + ncells_l - 1;
+            int si  = (ox1 < 0) ? ngh_l - 1 : ngh_l + half;
+            int sj0 = ngh_l;
+            int sk0 = ngh_l;
+            for (int v = 0; v < nvar_l; ++v) {
+              for (int sk = sk0; sk < sk0 + half; ++sk) {
+                for (int sj = sj0; sj < sj0 + half; ++sj) {
+                  int fj = ngh_l + 2*(sj - sj0);
+                  int fk = ngh_l + 2*(sk - sk0);
+                  Real cc = cbuf(m,v,sk,sj,si);
+                  // transverse slopes: the received coarse buffer holds ngh halo
+                  // cells on the side of the parent's interior (parity f = 0: above,
+                  // f = 1: below; icoar recv extents), so only the other edge needs a
+                  // one-sided slope. Quarter-cell offset = slope/4 per coarse cell.
+                  int sjm = (sj > ngh_l || f1 == 1) ? sj-1 : sj;
+                  int sjp = (sj < ngh_l+half-1 || f1 == 0) ? sj+1 : sj;
+                  int skm = (sk > ngh_l || f2 == 1) ? sk-1 : sk;
+                  int skp = (sk < ngh_l+half-1 || f2 == 0) ? sk+1 : sk;
+                  Real gy = 0.25*(cbuf(m,v,sk,sjp,si)-cbuf(m,v,sk,sjm,si))/(sjp-sjm);
+                  Real gz = 0.25*(cbuf(m,v,skp,sj,si)-cbuf(m,v,skm,sj,si))/(skp-skm);
+                  u(m,v,fk  ,fj  ,fig)=ot*(2.0*(cc-gy-gz)+u(m,v,fk  ,fj  ,fi));
+                  u(m,v,fk  ,fj+1,fig)=ot*(2.0*(cc+gy-gz)+u(m,v,fk  ,fj+1,fi));
+                  u(m,v,fk+1,fj  ,fig)=ot*(2.0*(cc-gy+gz)+u(m,v,fk+1,fj  ,fi));
+                  u(m,v,fk+1,fj+1,fig)=ot*(2.0*(cc+gy+gz)+u(m,v,fk+1,fj+1,fi));
+                }
+              }
+            }
+          } else if (ox2 != 0) {
+            int fjg = (ox2 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
+            int fj  = (ox2 < 0) ? ngh_l : ngh_l + ncells_l - 1;
+            int sj  = (ox2 < 0) ? ngh_l - 1 : ngh_l + half;
+            int si0 = ngh_l;
+            int sk0 = ngh_l;
+            for (int v = 0; v < nvar_l; ++v) {
+              for (int sk = sk0; sk < sk0 + half; ++sk) {
+                for (int si = si0; si < si0 + half; ++si) {
+                  int fi = ngh_l + 2*(si - si0);
+                  int fk = ngh_l + 2*(sk - sk0);
+                  Real cc = cbuf(m,v,sk,sj,si);
+                  int sim = (si > ngh_l || f1 == 1) ? si-1 : si;
+                  int sip = (si < ngh_l+half-1 || f1 == 0) ? si+1 : si;
+                  int skm = (sk > ngh_l || f2 == 1) ? sk-1 : sk;
+                  int skp = (sk < ngh_l+half-1 || f2 == 0) ? sk+1 : sk;
+                  Real gx = 0.25*(cbuf(m,v,sk,sj,sip)-cbuf(m,v,sk,sj,sim))/(sip-sim);
+                  Real gz = 0.25*(cbuf(m,v,skp,sj,si)-cbuf(m,v,skm,sj,si))/(skp-skm);
+                  u(m,v,fk  ,fjg,fi  )=ot*(2.0*(cc-gx-gz)+u(m,v,fk  ,fj,fi  ));
+                  u(m,v,fk  ,fjg,fi+1)=ot*(2.0*(cc+gx-gz)+u(m,v,fk  ,fj,fi+1));
+                  u(m,v,fk+1,fjg,fi  )=ot*(2.0*(cc-gx+gz)+u(m,v,fk+1,fj,fi  ));
+                  u(m,v,fk+1,fjg,fi+1)=ot*(2.0*(cc+gx+gz)+u(m,v,fk+1,fj,fi+1));
+                }
+              }
+            }
+          } else {
+            int fkg = (ox3 < 0) ? ngh_l - 1 : ngh_l + ncells_l;
+            int fk  = (ox3 < 0) ? ngh_l : ngh_l + ncells_l - 1;
+            int sk  = (ox3 < 0) ? ngh_l - 1 : ngh_l + half;
+            int si0 = ngh_l;
+            int sj0 = ngh_l;
+            for (int v = 0; v < nvar_l; ++v) {
+              for (int sj = sj0; sj < sj0 + half; ++sj) {
+                for (int si = si0; si < si0 + half; ++si) {
+                  int fi = ngh_l + 2*(si - si0);
+                  int fj = ngh_l + 2*(sj - sj0);
+                  Real cc = cbuf(m,v,sk,sj,si);
+                  int sim = (si > ngh_l || f1 == 1) ? si-1 : si;
+                  int sip = (si < ngh_l+half-1 || f1 == 0) ? si+1 : si;
+                  int sjm = (sj > ngh_l || f2 == 1) ? sj-1 : sj;
+                  int sjp = (sj < ngh_l+half-1 || f2 == 0) ? sj+1 : sj;
+                  Real gx = 0.25*(cbuf(m,v,sk,sj,sip)-cbuf(m,v,sk,sj,sim))/(sip-sim);
+                  Real gy = 0.25*(cbuf(m,v,sk,sjp,si)-cbuf(m,v,sk,sjm,si))/(sjp-sjm);
+                  u(m,v,fkg,fj  ,fi  )=ot*(2.0*(cc-gx-gy)+u(m,v,fk,fj  ,fi  ));
+                  u(m,v,fkg,fj  ,fi+1)=ot*(2.0*(cc+gx-gy)+u(m,v,fk,fj  ,fi+1));
+                  u(m,v,fkg,fj+1,fi  )=ot*(2.0*(cc-gx+gy)+u(m,v,fk,fj+1,fi  ));
+                  u(m,v,fkg,fj+1,fi+1)=ot*(2.0*(cc+gx+gy)+u(m,v,fk,fj+1,fi+1));
+                }
+              }
+            }
+          }
+        } else {
+          int gis, gie, gjs, gje, gks, gke;
+          if (ox1 < 0) {
+            gis = 0; gie = ngh_l - 1;
+          } else if (ox1 > 0) {
+            gis = ngh_l + ncells_l;
+            gie = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gis = ngh_l;
+            gie = ngh_l + ncells_l - 1;
+          }
+          if (ox2 < 0) {
+            gjs = 0; gje = ngh_l - 1;
+          } else if (ox2 > 0) {
+            gjs = ngh_l + ncells_l;
+            gje = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gjs = ngh_l;
+            gje = ngh_l + ncells_l - 1;
+          }
+          if (ox3 < 0) {
+            gks = 0; gke = ngh_l - 1;
+          } else if (ox3 > 0) {
+            gks = ngh_l + ncells_l;
+            gke = ngh_l + ncells_l + ngh_l - 1;
+          } else {
+            gks = ngh_l;
+            gke = ngh_l + ncells_l - 1;
+          }
+
+          for (int v = 0; v < nvar_l; ++v) {
+            for (int gk = gks; gk <= gke; ++gk) {
+              for (int gj = gjs; gj <= gje; ++gj) {
+                for (int gi = gis; gi <= gie; ++gi) {
+                  int ci, cj, ck;
+                  if (ox1 < 0)      ci = ngh_l - 1;
+                  else if (ox1 > 0) ci = ngh_l + half;
+                  else              ci = ngh_l + (gi - ngh_l)/2;
+                  if (ox2 < 0)      cj = ngh_l - 1;
+                  else if (ox2 > 0) cj = ngh_l + half;
+                  else              cj = ngh_l + (gj - ngh_l)/2;
+                  if (ox3 < 0)      ck = ngh_l - 1;
+                  else if (ox3 > 0) ck = ngh_l + half;
+                  else              ck = ngh_l + (gk - ngh_l)/2;
+
+                  u(m, v, gk, gj, gi) = cbuf(m, v, ck, cj, ci);
+                }
+              }
+            }
+          }
         }
-      }
+      });
+      tmember.team_barrier();
+
+      // Edge/corner ghosts on the parent's interior side of a coarser face (or edge)
+      // neighbor, which has no slot of its own; prolongation reads them. Inject from
+      // coarse_buf_, one thread per direction.
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(tmember, 27), [&](const int d) {
+        const int ox1 = d % 3 - 1, ox2 = (d / 3) % 3 - 1, ox3 = d / 9 - 1;
+        const int child[3] = {child_x, child_y, child_z};
+        const int o[3] = {ox1, ox2, ox3};
+        int nface = (ox1!=0?1:0) + (ox2!=0?1:0) + (ox3!=0?1:0);
+        if (nface < 2) return;
+        if (nghbr_d(m, NeighborIndex(ox1, ox2, ox3, 0, 0)).gid >= 0) return;
+        if (nface == 2 && nghbr_d(m, NeighborIndex(ox1, ox2, ox3, 1, 0)).gid >= 0) return;
+        // drop the offsets that point into the parent (child 0 -> +1, child 1 -> -1)
+        int r[3];
+        for (int q = 0; q < 3; ++q) r[q] = (o[q] == 1 - 2*child[q]) ? 0 : o[q];
+        int nr = (r[0]!=0?1:0) + (r[1]!=0?1:0) + (r[2]!=0?1:0);
+        if (nr == 0 || nr == nface) return;
+        // slot of a coarser neighbor in direction r (see MeshBlock::SetNeighbors)
+        int fa, fb = 0;
+        if (nr == 1) {
+          fa = (r[0] != 0) ? child[1] : child[0];
+          fb = (r[2] != 0) ? child[1] : child[2];
+        } else {
+          fa = (r[2] == 0) ? child[2] : (r[1] == 0) ? child[1] : child[0];
+        }
+        int n = NeighborIndex(r[0], r[1], r[2], fa, fb);
+        if (nghbr_d(m, n).gid < 0 || nghbr_d(m, n).lev >= m_lev) return;
+
+        int gis = (ox1 < 0) ? 0 : (ox1 > 0) ? ngh_l + ncells_l : ngh_l;
+        int gjs = (ox2 < 0) ? 0 : (ox2 > 0) ? ngh_l + ncells_l : ngh_l;
+        int gks = (ox3 < 0) ? 0 : (ox3 > 0) ? ngh_l + ncells_l : ngh_l;
+        int gie = (ox1 == 0) ? ngh_l + ncells_l - 1 : gis + ngh_l - 1;
+        int gje = (ox2 == 0) ? ngh_l + ncells_l - 1 : gjs + ngh_l - 1;
+        int gke = (ox3 == 0) ? ngh_l + ncells_l - 1 : gks + ngh_l - 1;
+        for (int v = 0; v < nvar_l; ++v) {
+          for (int gk = gks; gk <= gke; ++gk) {
+            for (int gj = gjs; gj <= gje; ++gj) {
+              for (int gi = gis; gi <= gie; ++gi) {
+                int ci = (ox1 < 0) ? ngh_l - 1 : (ox1 > 0) ? ngh_l + half
+                                                           : ngh_l + (gi - ngh_l)/2;
+                int cj = (ox2 < 0) ? ngh_l - 1 : (ox2 > 0) ? ngh_l + half
+                                                           : ngh_l + (gj - ngh_l)/2;
+                int ck = (ox3 < 0) ? ngh_l - 1 : (ox3 > 0) ? ngh_l + half
+                                                           : ngh_l + (gk - ngh_l)/2;
+                u(m, v, gk, gj, gi) = cbuf(m, v, ck, cj, ci);
+              }
+            }
+          }
+        }
+      });
   });
 
   return TaskStatus::complete;
@@ -2783,6 +2845,10 @@ TaskStatus MultigridBoundaryValues::InitRecvMG(const int nvars) {
     BuildRankPackedMGMetadata(nvars, lev_, skip_fc_ir);
     mg_rp_active_level_ = -1;
   }
+
+  // The previous UnpackMG may still be reading this buffer on the device; finish it
+  // before MPI can write into the buffer again.
+  if (!mg_recv_var_msgs_.empty()) Kokkos::fence();
 
   // Payload-only Irecv: the receiver derives the payload layout from its own
   // sorted recv entries (see BuildRankPackedMGMetadata), so no header is sent.
